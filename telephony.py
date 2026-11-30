@@ -11,6 +11,7 @@ if __package__:
 else:
     import gmail, voice, automation
 router=APIRouter()
+EXOTEL_HOSTS=frozenset(('api.in.exotel.com','api.exotel.com'))
 SAFE_ID=re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 PHONE=re.compile(r'^\+91[6-9][0-9]{9}$')
 LANG={'en':('en-IN','ishita'),'hi':('hi-IN','priya'),'pa':('pa-IN','suhani')}
@@ -24,9 +25,11 @@ def cfg():
     if os.getenv('ENABLE_LIVE_VOICE')!='true':return None
     try:
         account=os.environ['EXOTEL_ACCOUNT_SID'];key=os.environ['EXOTEL_API_KEY'];token=os.environ['EXOTEL_API_TOKEN'];url=os.environ['VOICE_PUBLIC_ORIGIN'].rstrip('/');speech=os.environ['SARVAM_API_KEY'];secret=base64.urlsafe_b64decode(os.environ['VOICE_SIGNING_KEY']);cipher=base64.urlsafe_b64decode(os.environ['VOICE_TRANSCRIPT_KEY']);capacity=int(os.environ['VOICE_CONCURRENT_CHANNELS'])
+        host=os.getenv('EXOTEL_VOICE_HOST','api.in.exotel.com').strip().lower()
+        if host not in EXOTEL_HOSTS:return None
         u=urlparse(url)
         if not 1<=capacity<=1000 or not SAFE_ID.fullmatch(account) or not key or not token or u.scheme!='https' or not u.hostname or u.username or u.password or u.path or u.query or u.fragment or not speech or len(secret)!=32 or len(cipher)!=32 or secret==cipher:return None
-        return dict(account=account,key=key,token=token,url=url,speech=speech,secret=secret,cipher=cipher,capacity=capacity)
+        return dict(account=account,key=key,token=token,url=url,speech=speech,secret=secret,cipher=cipher,capacity=capacity,host=host)
     except (ValueError,KeyError,TypeError):return None
 
 def scoped(c,b,phone=None,caller=None):
@@ -34,7 +37,10 @@ def scoped(c,b,phone=None,caller=None):
 
 def signature(c,call,purpose):return hmac.new(c['secret'],f"voice-v1:{purpose}:{c['b']}:{call}".encode(),hashlib.sha256).hexdigest()
 def valid(c,call,purpose,sig):return c is not None and len(sig)==64 and hmac.compare_digest(signature(c,call,purpose),sig)
-def provider_url(c):return f"https://api.in.exotel.com/v1/Accounts/{c['account']}/Calls"
+def provider_url(c):
+    host=c.get('host','api.in.exotel.com')
+    if host not in EXOTEL_HOSTS:raise ValueError('Invalid Exotel voice host')
+    return f"https://{host}/v1/Accounts/{c['account']}/Calls"
 def request_fields(c,call):
     media=c['url'].replace('https://','wss://',1)+f"/voice/media/{c['b']}/{call}?sample-rate=16000&sig={signature(c,call,'media')}"
     callback=c['url']+f"/voice/status/{c['b']}/{call}?sig={signature(c,call,'status')}"
