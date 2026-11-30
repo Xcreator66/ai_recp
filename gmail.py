@@ -1,5 +1,5 @@
 """Gmail authorization and read sync for explicitly tracked lead threads."""
-import base64, hashlib, os, secrets, re
+import base64, hashlib, os, secrets, re, logging
 from datetime import datetime, timezone
 from email.utils import getaddresses
 from urllib.parse import urlencode, urlparse
@@ -11,6 +11,11 @@ from fastapi.responses import JSONResponse, HTMLResponse
 from typing import Annotated
 
 router = APIRouter()
+logger = logging.getLogger("uvicorn.error")
+
+def callback_failure(reason, status=None):
+    logger.warning("SAGI_GMAIL_CALLBACK reason=%s status=%s", reason, status if status is not None else "n/a")
+    return page(False)
 SCOPE = 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send'
 TOKEN = 'https://oauth2.googleapis.com/token'
 API = 'https://gmail.googleapis.com/gmail/v1/users/me'
@@ -59,6 +64,18 @@ async def google_json(method,url,**kwargs):
             r=await client.request(method,url,**kwargs); r.raise_for_status(); data=r.json()
         if not isinstance(data,dict): raise ValueError()
         return data
+    except httpx.HTTPStatusError as exc:
+        # Never log the request URL, response body, headers or credentials.
+        operation='token' if url==TOKEN else ('profile' if url==API+'/profile' else 'gmail_api')
+        reason='unknown'
+        try:
+            payload=exc.response.json()
+            code=payload.get('error') if isinstance(payload,dict) else None
+            if isinstance(code,str) and code in ('invalid_client','invalid_grant','invalid_request','unauthorized_client','unsupported_grant_type','invalid_scope','access_denied'):
+                reason=code
+        except (ValueError,TypeError): pass
+        logger.warning('SAGI_GMAIL_GOOGLE operation=%s status=%s reason=%s',operation,exc.response.status_code,reason)
+        raise HTTPException(502,'Google request failed; check connection or reconnect') from None
     except (httpx.HTTPError,ValueError): raise HTTPException(502,'Google request failed; check connection or reconnect') from None
 
 @router.get('/workspaces/{business}/gmail')
@@ -74,19 +91,37 @@ async def start(business: UUID,authorization: Annotated[str|None,Header()]=None)
 
 @router.get('/oauth/gmail/callback')
 async def callback(state: str='',code: str='',error: str=''):
-    if not state or len(state)>128: return page(False)
+    if not state or len(state)>128: return callback_failure('missing_or_invalid_state')
+    stage='consume_state'
     try:
         m=core(); pending=await m.rpc('gmail_consume_state',{'p_state':digest(state)})
-        if pending.get('result')!='ok' or error or not code or len(code)>4096: return page(False)
+        if pending.get('result')!='ok': return callback_failure('state_expired_or_used')
+        if error: return callback_failure('google_authorization_denied')
+        if not code or len(code)>4096: return callback_failure('missing_or_invalid_code')
+        stage='configuration'
         b,g=pending['business_id'],pending['generation']; cid,secret,redirect,_=cfg()
-        tokens=await google_json('POST',TOKEN,data={'client_id':cid,'client_secret':secret,'redirect_uri':redirect,'code':code,'code_verifier':unseal(pending['verifier_cipher'],b,g,'pkce'),'grant_type':'authorization_code'})
-        if not set(SCOPE.split()).issubset(tokens.get('scope','').split()) or not tokens.get('refresh_token') or not tokens.get('access_token'): return page(False)
+        stage='pkce_decryption'
+        verifier=unseal(pending['verifier_cipher'],b,g,'pkce')
+        stage='token_exchange'
+        tokens=await google_json('POST',TOKEN,data={'client_id':cid,'client_secret':secret,'redirect_uri':redirect,'code':code,'code_verifier':verifier,'grant_type':'authorization_code'})
+        if not set(SCOPE.split()).issubset(tokens.get('scope','').split()): return callback_failure('missing_gmail_scopes')
+        if not tokens.get('refresh_token'): return callback_failure('missing_refresh_token')
+        if not tokens.get('access_token'): return callback_failure('missing_access_token')
+        stage='gmail_profile'
         profile=await google_json('GET',API+'/profile',headers={'Authorization':'Bearer '+tokens['access_token']})
         email=profile.get('emailAddress','').strip().lower()
-        if not email or '@' not in email or len(email)>254: return page(False)
-        result=await m.rpc('gmail_finish',{'p_business':b,'p_generation':g,'p_email':email,'p_refresh':seal(tokens['refresh_token'],b,g,'refresh')})
-        return page(result.get('result')=='ok')
-    except (HTTPException,KeyError,TypeError,ValueError): return page(False)
+        if not email or '@' not in email or len(email)>254: return callback_failure('invalid_mailbox_profile')
+        stage='encrypt_refresh_token'
+        encrypted=seal(tokens['refresh_token'],b,g,'refresh')
+        stage='save_mailbox'
+        result=await m.rpc('gmail_finish',{'p_business':b,'p_generation':g,'p_email':email,'p_refresh':encrypted})
+        if result.get('result')=='ok':
+            logger.info('SAGI_GMAIL_CALLBACK result=ok')
+            return page(True)
+        reason=result.get('result')
+        return callback_failure(reason if reason in ('stale','mailbox_in_use') else 'save_mailbox_rejected')
+    except HTTPException as exc: return callback_failure(stage,exc.status_code)
+    except (KeyError,TypeError,ValueError): return callback_failure(stage)
 
 @router.post('/workspaces/{business}/gmail/confirm/{generation}')
 async def confirm(business: UUID,generation: UUID,authorization: Annotated[str|None,Header()]=None):
