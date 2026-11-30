@@ -1,5 +1,5 @@
 """Gmail authorization and read sync for explicitly tracked lead threads."""
-import base64, hashlib, os, secrets, re, logging
+import base64, hashlib, os, secrets, re, logging, asyncio
 from datetime import datetime, timezone
 from email.utils import getaddresses
 from urllib.parse import urlencode, urlparse
@@ -9,6 +9,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse, HTMLResponse
 from typing import Annotated
+
+if __package__: from . import email_health, mail_content
+else: import email_health, mail_content
 
 router = APIRouter()
 logger = logging.getLogger("uvicorn.error")
@@ -41,9 +44,10 @@ def unseal(value,business,generation,purpose):
 
 def digest(value): return hashlib.sha256(value.encode()).hexdigest()
 def no_cache(data): return JSONResponse(data,headers={'Cache-Control':'no-store'})
-def page(ok):
-    msg='Authorization received. Return to the app, refresh and confirm the displayed mailbox.' if ok else 'Gmail connection was not completed. Return to the app and try again.'
-    return HTMLResponse('<!doctype html><meta charset=utf-8><title>Gmail connection</title><p>'+msg+'</p>',status_code=200 if ok else 400,headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'"})
+def page(ok,reason=None):
+    msg='Authorization received. Return to the app, refresh and confirm the displayed mailbox.' if ok else 'Email connection was not completed. Return to the app and try again.'
+    if not ok and reason in email_health.MESSAGES: msg+=' '+email_health.MESSAGES[reason]
+    return HTMLResponse('<!doctype html><meta charset=utf-8><title>Email connection</title><p>'+msg+'</p>',status_code=200 if ok else 400,headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'"})
 
 def core():
     # Supports both uvicorn main:app and package imports in tests.
@@ -65,18 +69,9 @@ async def google_json(method,url,**kwargs):
         if not isinstance(data,dict): raise ValueError()
         return data
     except httpx.HTTPStatusError as exc:
-        # Never log the request URL, response body, headers or credentials.
         operation='token' if url==TOKEN else ('profile' if url==API+'/profile' else 'gmail_api')
-        reason='unknown'
-        try:
-            payload=exc.response.json()
-            code=payload.get('error') if isinstance(payload,dict) else None
-            if isinstance(code,str) and code in ('invalid_client','invalid_grant','invalid_request','unauthorized_client','unsupported_grant_type','invalid_scope','access_denied'):
-                reason=code
-        except (ValueError,TypeError): pass
-        logger.warning('SAGI_GMAIL_GOOGLE operation=%s status=%s reason=%s',operation,exc.response.status_code,reason)
-        raise HTTPException(502,'Google request failed; check connection or reconnect') from None
-    except (httpx.HTTPError,ValueError): raise HTTPException(502,'Google request failed; check connection or reconnect') from None
+        raise email_health.response_failure(exc.response,'google',operation) from None
+    except (httpx.HTTPError,ValueError): raise email_health.ProviderFailure('provider_unavailable') from None
 
 @router.get('/workspaces/{business}/gmail')
 async def status(business: UUID,authorization: Annotated[str|None,Header()]=None):
@@ -91,6 +86,10 @@ async def start(business: UUID,authorization: Annotated[str|None,Header()]=None)
 
 @router.get('/oauth/gmail/callback')
 async def callback(state: str='',code: str='',error: str=''):
+    if state.startswith('repair1.'):
+        if __package__: from . import email_recovery
+        else: import email_recovery
+        return await email_recovery.callback('google',state,code,error)
     if not state or len(state)>128: return callback_failure('missing_or_invalid_state')
     stage='consume_state'
     try:
@@ -120,6 +119,9 @@ async def callback(state: str='',code: str='',error: str=''):
             return page(True)
         reason=result.get('result')
         return callback_failure(reason if reason in ('stale','mailbox_in_use') else 'save_mailbox_rejected')
+    except email_health.ProviderFailure as exc:
+        logger.warning("SAGI_EMAIL_CALLBACK provider=google stage=%s reason=%s",stage,exc.reason)
+        return page(False,exc.reason)
     except HTTPException as exc: return callback_failure(stage,exc.status_code)
     except (KeyError,TypeError,ValueError): return callback_failure(stage)
 
@@ -147,7 +149,7 @@ def candidate(msg,tracked,mailbox):
     if set(msg.get('labelIds',[])) & {'SENT','DRAFT','SPAM','TRASH'}: return None
     headers={}
     for h in msg.get('payload',{}).get('headers',[]): headers.setdefault(h['name'].lower(),[]).append(h['value'])
-    if any(v.lower().strip()!='no' for v in headers.get('auto-submitted',[])) or any(v.lower().strip() in {'bulk','junk','list','auto_reply'} for v in headers.get('precedence',[])) or 'list-id' in headers or 'x-auto-response-suppress' in headers: return None
+    if mail_content.automated(headers,msg.get('payload',{}).get('mimeType','')): return None
     senders=getaddresses(headers.get('from',[])); expected=tracked['customer_email'].lower()
     if len(senders)!=1 or senders[0][1].lower()!=expected or expected==mailbox.lower(): return None
     try:
@@ -159,12 +161,47 @@ def candidate(msg,tracked,mailbox):
     if not body: body='[Email requires manual review: plain-text content unavailable]'
     return {'p_message':msg['id'],'p_sender':expected,'p_body':body[:20000],'p_received':received.isoformat()}
 
+async def complete_content(msg,headers):
+    plain=[];html=[];attachments=[];count=0
+    async def walk(p,depth=0):
+        nonlocal count
+        count+=1
+        if count>50 or depth>8:raise ValueError('MIME structure too large')
+        kind=p.get('mimeType','').lower();name=p.get('filename','');parts=p.get('parts',[])
+        if kind.startswith('multipart/') and not name:
+            if not parts:raise ValueError('Missing MIME parts')
+            for child in parts:await walk(child,depth+1)
+            return
+        if parts or kind not in ('text/plain','text/html','text/csv','text/tab-separated-values','application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document'):raise ValueError('Unsupported MIME part')
+        if name and not mail_content.supported_attachment(name,kind):raise ValueError('Unsupported attachment type')
+        info=p.get('body',{});size=info.get('size');aid=info.get('attachmentId')
+        if aid:
+            if not isinstance(size,int) or not 0<=size<=mail_content.MAX_BYTES or not re.fullmatch(r'[A-Za-z0-9_=-]{1,2048}',aid):raise ValueError('Attachment size or ID unavailable')
+            info=await google_json('GET',API+'/messages/'+msg['id']+'/attachments/'+aid,headers=headers)
+        raw=mail_content.b64(info.get('data',''))
+        if size is not None and size!=len(raw):raise ValueError('Incomplete attachment')
+        if name:
+            attachments.append(await asyncio.to_thread(mail_content.attachment,name,kind,raw))
+        elif kind=='text/plain':plain.append(mail_content.decode(raw))
+        elif kind=='text/html':html.append(mail_content.text_body(raw.decode('utf-8','strict'),kind))
+        else:raise ValueError('Unnamed attachment')
+    await walk(msg.get('payload',{}))
+    return mail_content.combine('\n'.join(plain or html),attachments)
+
 @router.post('/workspaces/{business}/gmail/sync')
 async def sync(business: UUID,authorization: Annotated[str|None,Header()]=None):
     data=await manage(business,authorization,'sync')
     return no_cache(await sync_data(str(business),data))
 
 async def sync_data(b,data):
+    if str(data.get("refresh_cipher") or "").startswith("imap1:"):
+        if __package__: from . import standard_email
+        else: import standard_email
+        return await standard_email.sync_data(b,data)
+    if str(data.get("refresh_cipher") or "").startswith("ms1:"):
+        if __package__: from . import universal_email
+        else: import universal_email
+        return await universal_email.sync_data(b,data)
     cid,secret,_,_=cfg(); g=data['generation']; m=core()
     token=await google_json('POST',TOKEN,data={'client_id':cid,'client_secret':secret,'refresh_token':unseal(data['refresh_cipher'],b,g,'refresh'),'grant_type':'refresh_token'})
     if not token.get('access_token'): raise HTTPException(502,'Google access unavailable')
@@ -172,19 +209,68 @@ async def sync_data(b,data):
     if profile.get('emailAddress','').lower()!=data['email'].lower(): raise HTTPException(409,'Mailbox identity changed')
     accepted=0; checked=0
     for t in data['threads']:
-        if not ID.fullmatch(t['thread_id']): raise HTTPException(503,'Invalid tracked thread')
-        thread=await google_json('GET',API+'/threads/'+t['thread_id'],headers={'Authorization':'Bearer '+token['access_token']},params={'format':'full'})
-        messages=thread.get('messages',[])
-        sent_ids={h['value'].strip() for msg in messages if msg.get('threadId')==t['thread_id'] and 'SENT' in msg.get('labelIds',[]) for h in msg.get('payload',{}).get('headers',[]) if h['name'].lower()=='message-id'}
+        tid=t['thread_id'];started=datetime.now(timezone.utc).isoformat()
+        if not ID.fullmatch(tid):raise HTTPException(503,'Invalid tracked thread')
+        try:known=await mail_content.scope(m,b,g,tid)
+        except ValueError:raise HTTPException(409,'Tracked receipts unavailable') from None
+        headers={'Authorization':'Bearer '+token['access_token']}
+        thread=await google_json('GET',API+'/threads/'+tid,headers=headers,params={'format':'full'})
+        messages=thread.get('messages')
+        if not isinstance(messages,list) or not messages or len(messages)>500:raise HTTPException(502,'Incomplete thread')
+        sent_ids={h['value'].strip() for msg in messages if msg.get('threadId')==tid and msg.get('id') in known and 'SENT' in msg.get('labelIds',[]) for h in msg.get('payload',{}).get('headers',[]) if h['name'].lower()=='message-id'}
+        visible={msg.get('id') for msg in messages if msg.get('threadId')==tid and 'SENT' in msg.get('labelIds',[])}
+        review=not known.issubset(visible) or not sent_ids
         for msg in messages:
+            if msg.get('threadId')==tid and msg.get('id') in known and 'SENT' in msg.get('labelIds',[]):continue
+            try:
+                recent=datetime.fromtimestamp(int(msg['internalDate'])/1000,timezone.utc)>datetime.fromisoformat(t['first_sent_at'].replace('Z','+00:00'))
+            except (KeyError,ValueError,TypeError,OverflowError):review=True;continue
+            if msg.get('threadId')!=tid:review=True;continue
+            if msg.get('id') in known and 'SENT' in msg.get('labelIds',[]):continue
+            if not recent:continue
             record=candidate(msg,t,data['email'])
-            if record:
-                refs={ref for h in msg.get('payload',{}).get('headers',[]) if h['name'].lower() in ('references','in-reply-to') for ref in re.findall(r'<[^<>\s]+>',h['value'])}
-                if not refs.intersection(sent_ids):
-                    record['p_body']='[Email requires manual review: reply reference unavailable] '+record['p_body'][:19000]
-            if record:
-                result=await m.rpc('gmail_record_reply',{'p_business':b,'p_generation':g,'p_thread':t['thread_id'],**record})
-                if result.get('result')=='stale': raise HTTPException(409,'Connection changed')
-                accepted+=int(result.get('result')=='accepted')
-        await m.rpc('gmail_mark_checked',{'p_business':b,'p_generation':g,'p_thread':t['thread_id']}); checked+=1
+            if not record:review=True;continue
+            refs={ref for h in msg.get('payload',{}).get('headers',[]) if h['name'].lower() in ('references','in-reply-to') for ref in re.findall(r'<[^<>\s]+>',h['value'])}
+            try:
+                if not refs.intersection(sent_ids):raise ValueError('Reference unavailable')
+                hh={};[hh.setdefault(x['name'].lower(),[]).append(x['value']) for x in msg.get('payload',{}).get('headers',[])]
+                if data['email'].lower() not in [a.lower() for _,a in getaddresses(hh.get('to',[])+hh.get('cc',[]))]:raise ValueError('Recipient mismatch')
+                if hh.get('reply-to') and [a.lower() for _,a in getaddresses(hh['reply-to'])]!=[t['customer_email'].lower()]:raise ValueError('Reply-To mismatch')
+                record['p_body']=await complete_content(msg,headers)
+            except (ValueError,TypeError,KeyError,UnicodeError,HTTPException):
+                record['p_body']=mail_content.REVIEW+record['p_body'][:10000];review=True
+            result=await m.rpc('gmail_record_reply',{'p_business':b,'p_generation':g,'p_thread':tid,**record})
+            if result.get('result') not in ('accepted','duplicate','ignored'):raise HTTPException(409,'Connection changed')
+            accepted+=int(result.get('result')=='accepted')
+        try:
+            if review:await mail_content.hold(m,b,g,tid);continue
+            await mail_content.mark(m,b,g,tid,started);checked+=1
+        except ValueError:raise HTTPException(409,'Mailbox scan changed') from None
     return {'checked':checked,'accepted':accepted,'external_actions':False}
+
+async def reconcile_sent(headers,payload):
+    """Positive sent-item evidence only. Never send or retry a delivery here."""
+    from email.parser import BytesParser
+    from email import policy
+    try:
+        raw=mail_content.b64(payload['raw']);original=BytesParser(policy=policy.default).parsebytes(raw)
+        mid=str(original.get('Message-ID',''))
+        if not re.fullmatch(r'<[0-9a-f-]{36}@receptionist\.engineerdesk\.co>',mid):return {}
+        page=await google_json('GET',API+'/messages',headers=headers,params={'q':'in:sent rfc822msgid:'+mid,'maxResults':2})
+        rows=page.get('messages',[])
+        if len(rows)!=1 or page.get('nextPageToken') or not ID.fullmatch(rows[0].get('id','')):return {}
+        found=await google_json('GET',API+'/messages/'+rows[0]['id'],headers=headers,params={'format':'raw'})
+        if found.get('id')!=rows[0]['id'] or 'SENT' not in found.get('labelIds',[]) or not ID.fullmatch(found.get('threadId','')) or (payload.get('threadId') and payload['threadId']!=found['threadId']):return {}
+        copy=BytesParser(policy=policy.default).parsebytes(mail_content.b64(found['raw']))
+        for field in ('Message-ID','From','To','Cc','Bcc','Subject','In-Reply-To','References'):
+            if original.get_all(field,[])!=copy.get_all(field,[]):return {}
+        if mail_content.mime_text(original).strip()!=mail_content.mime_text(copy).strip():return {}
+        return {'id':found['id'],'threadId':found['threadId']}
+    except (HTTPException,ValueError,KeyError,TypeError,UnicodeError):return {}
+
+async def send_with_reconciliation(headers,payload):
+    try:
+        result=await google_json('POST',API+'/messages/send',headers=headers,json=payload)
+        if ID.fullmatch(result.get('id','')) and ID.fullmatch(result.get('threadId','')):return result
+    except HTTPException:pass
+    return await reconcile_sent(headers,payload)

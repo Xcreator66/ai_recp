@@ -10,3 +10,9 @@ websockets==16.0
 # Optional FCM delivery (server only)
 google-auth==2.40.3
 requests==2.32.5
+
+# DNS TXT verification
+dnspython==2.8.0
+
+# Isolated bounded PDF text extraction
+pypdf==7.2.0

@@ -30,8 +30,9 @@ async def enable(business:UUID,settings:Enable,authorization:Annotated[str|None,
 @router.post('/workspaces/{business}/automation/pause')
 async def pause(business:UUID,authorization:Annotated[str|None,Header()]=None):return await manage(business,'pause',authorization)
 @router.post('/workspaces/{business}/leads/{lead}/{action}')
-async def handover(business:UUID,lead:UUID,action:Literal['takeover','handback'],authorization:Annotated[str|None,Header()]=None):
+async def handover(business:UUID,lead:UUID,action:Literal['takeover','handback','close'],authorization:Annotated[str|None,Header()]=None):
     m=core();uid=await m.user_id(authorization)
+    if action=='close':return gmail.no_cache(email.check_result(await m.rpc('close_lead',{'p_user':uid,'p_business':str(business),'p_lead':str(lead)})))
     return gmail.no_cache(email.check_result(await m.rpc('automation_handover',{'p_user':uid,'p_business':str(business),'p_lead':str(lead),'p_action':action})))
 
 # Conservative extra guard, not a comprehensive multilingual opt-out classifier.
@@ -45,7 +46,7 @@ async def process(b,lead):
     if not live_auto():return 'disabled'
     data=await m.rpc('automation_claim',{'p_business':b,'p_lead':lead})
     if data.get('result')!='ok':return 'blocked'
-    d=data['draft_id'];ctx=data['context']
+    d=data['draft_id'];ctx=data['context'];ctx['_usage_guard']=(b,d)
     if ctx['lead'].get('is_test') is False:ctx['_billing']=(b,'email:'+d)
     try:
         output=email.validate_selection(None,ctx) if needs_review(ctx) else await email.select_evidence(ctx)
@@ -66,6 +67,11 @@ async def cycle():
     b=data['business_id'];uid=data['owner_user_id']
     sync=await m.rpc('gmail_manage',{'p_user':uid,'p_business':b,'p_action':'sync'})
     if sync.get('result')!='ok':return 'sync_deferred'
+    if str(sync.get('refresh_cipher') or '').startswith('imap1:'):
+        if __package__: from . import standard_email
+        else: import standard_email
+        if not standard_email.automatic_enabled() or await m.rpc('standard_automation_approved',{'p_business':b,'p_generation':sync['generation']}) is not True:return 'provider_pilot'
+    if str(sync.get('refresh_cipher') or '').startswith('ms1:') and os.getenv('ENABLE_MICROSOFT_AUTO_EMAIL','').lower()!='true':return 'provider_pilot' 
     await gmail.sync_data(b,sync)
     if not live_auto():return 'disabled'
     rows=await m.rpc('automation_candidates',{'p_business':b})

@@ -44,13 +44,19 @@ def validate_selection(result,ctx):
 
 async def select_evidence(ctx):
     if not any(x.get('content','').strip() for x in ctx['knowledge']): return validate_selection(None,ctx)
-    if any('[Email requires manual review:' in m['body'] for m in ctx['messages'] if m['direction']=='incoming'): return validate_selection(None,ctx)
+    if any('[Email requires manual review:' in m['body'] and not (ctx.get('_manual_standard_review') and m['body'].startswith('[Email requires manual review: IMAP sender/thread verification] ')) for m in ctx['messages'] if m['direction']=='incoming'): return validate_selection(None,ctx)
     url,key,model=ai_config()
     metering=ctx.get('_billing')
     usage=None
+    if __package__: from . import usage_guard
+    else: import usage_guard
+    # The server sets this tuple for both test and real draft operations.
+    guard=ctx.get('_usage_guard')
+    if guard: await usage_guard.reserve(guard[0],'ai',guard[1])
+    elif os.getenv('ENABLE_USAGE_GUARD','').lower()=='true': raise HTTPException(503,'Missing usage reservation context')
     # No addresses, names, phone numbers, tokens, internal IDs or other tenants in model payload.
     # Free-text enquiries may still contain personal data; provider agreement is required.
-    payload={'subject':ctx['lead']['subject'],'enquiry':ctx['lead']['enquiry'],'knowledge':ctx['knowledge'],'messages':[{'direction':m['direction'],'body':m['body'][:4000]} for m in ctx['messages'][-10:]]}
+    payload={'subject':ctx['lead']['subject'],'enquiry':ctx['lead']['enquiry'],'knowledge':ctx['knowledge'],'messages':[{'direction':m['direction'],'body':m['body'][:12000] if i==len(ctx['messages'][-10:])-1 else m['body'][:4000]} for i,m in enumerate(ctx['messages'][-10:])]}
     async with httpx.AsyncClient(timeout=35,follow_redirects=False) as client:
         try:
             r=await client.post(url,headers={'Authorization':'Bearer '+key},json={'model':model,'messages':[{'role':'system','content':SYSTEM},{'role':'user','content':json.dumps(payload,ensure_ascii=False)}],'temperature':0,'max_tokens':1200});r.raise_for_status()
@@ -74,6 +80,8 @@ def check_result(result):
 async def draft(business:UUID,lead:UUID,authorization:Annotated[str|None,Header()]=None):
     m=core();uid=await m.user_id(authorization);ai_config();b=str(business)
     data=check_result(await m.rpc('email_claim',{'p_user':uid,'p_business':b,'p_lead':str(lead)}))
+    data['context']['_usage_guard']=(b,data['draft_id'])
+    data['context']['_manual_standard_review']=True
     if data['context']['lead'].get('is_test') is False:
         data['context']['_billing']=(b,'email:'+data['draft_id'])
     try: output=await select_evidence(data['context'])
@@ -122,6 +130,7 @@ async def prepare(data,b):
         from email.utils import getaddresses
         senders=getaddresses(h.get('from',[]))
         if len(senders)!=1 or senders[0][1].lower()!=ctx['lead']['email'].lower(): raise ValueError('parent sender mismatch')
+        if h.get('reply-to') and [a.lower() for _,a in getaddresses(h['reply-to'])]!=[ctx['lead']['email'].lower()]:raise ValueError('Reply-To mismatch')
         if len(h.get('subject',[]))!=1 or len(h.get('message-id',[]))!=1: raise ValueError('parent headers missing')
         # Any newer message (including human sent mail) needs sync/review before reply.
         if any(x.get('id')!=pid and int(x.get('internalDate',0))>=int(p['internalDate']) for x in rows): raise ValueError('newer conversation activity')
@@ -141,12 +150,27 @@ async def deliver_claimed(b,d,data,automatic=False):
     m=core()
     outcome='failed';receipt={}
     try:
-        headers,payload=await prepare(data,b)
+        if __package__: from . import universal_email
+        else: import universal_email
+        if __package__: from . import usage_guard
+        else: import usage_guard
+        if __package__: from . import standard_email
+        else: import standard_email
+        standard=standard_email.is_standard(data)
+        microsoft=universal_email.is_microsoft(data)
+        if standard and automatic:
+            if not standard_email.automatic_enabled() or await m.rpc('standard_automation_approved',{'p_business':b,'p_generation':data['generation']}) is not True:raise HTTPException(503,"Standard email automation not approved")
+        if microsoft and automatic and os.getenv("ENABLE_MICROSOFT_AUTO_EMAIL", "").lower()!="true": raise HTTPException(503,"Automatic delivery disabled for this provider")
+        await usage_guard.reserve(b,'email',d)
+        if standard: prepared=await standard_email.prepare(data,b,d)
+        elif microsoft: headers,did,conv=await universal_email.prepare(data,b)
+        else: headers,payload=await prepare(data,b)
         if os.getenv('ENABLE_LIVE_EMAIL','').lower()!='true' or (automatic and os.getenv('ENABLE_AUTO_EMAIL','').lower()!='true'): raise HTTPException(503,'Delivery disabled')
         check_result(await m.rpc('automation_send_check' if automatic else 'email_send_check',{'p_business':b,'p_draft':d}))
         outcome='uncertain' # from this moment, never retry automatically
-        res=await gmail.google_json('POST',gmail.API+'/messages/send',headers=headers,json=payload)
-        if gmail.ID.fullmatch(res.get('id','')) and gmail.ID.fullmatch(res.get('threadId','')):
+        res=await standard_email.send_prepared(*prepared) if standard else await universal_email.send_prepared(headers,did,conv) if microsoft else await gmail.send_with_reconciliation(headers,payload)
+        pattern=universal_email.ID if microsoft else gmail.ID
+        if pattern.fullmatch(res.get('id','')) and pattern.fullmatch(res.get('threadId','')):
             outcome='sent';receipt={'p_message':res['id'],'p_thread':res['threadId']}
     except (HTTPException,ValueError,TypeError,KeyError,IndexError): pass
     done=check_result(await m.rpc('email_send_finish',{'p_business':b,'p_draft':d,'p_outcome':outcome,**receipt}))

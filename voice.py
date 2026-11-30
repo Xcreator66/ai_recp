@@ -1,7 +1,7 @@
 """Knowledge-grounded voice responses and owner call controls."""
 import os, re
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid5, NAMESPACE_URL
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 if __package__:
@@ -72,7 +72,12 @@ async def conversation(data:Conversation,knowledge,metering=None,context=None,hi
             spoken=[{'direction':'incoming' if t['speaker']=='customer' else 'outgoing','body':t['text']} for t in (history or [])+turns[:-1]]
             ctx={'lead':{'subject':lead.get('subject','Customer voice enquiry'),'enquiry':q},'knowledge':knowledge,'messages':([{'direction':'incoming','body':lead['enquiry']}] if lead.get('enquiry') else [])+previous+spoken}
             ctx['messages']=ctx['messages'][-10:]
-            if metering:ctx['_billing']=(metering[0],metering[1]+':'+str(answered))
+            if metering:
+                # Stable per-call/turn reservation; billing and attempt tracking use
+                # the same source, but the reservation RPC requires a UUID.
+                source=metering[1]+':'+str(answered)
+                ctx['_billing']=(metering[0],source)
+                ctx['_usage_guard']=(metering[0],str(uuid5(NAMESPACE_URL, 'sagi:voice-ai:'+str(metering[0])+':'+source)))
             try: selected=await email.select_evidence(ctx)
             except (HTTPException,ValueError,KeyError,TypeError): selected={'status':'handover'}
             # Revalidate exact quotes locally; no generated claims or translated facts.

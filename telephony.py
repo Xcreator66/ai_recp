@@ -15,6 +15,9 @@ SAFE_ID=re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 PHONE=re.compile(r'^\+91[6-9][0-9]{9}$')
 LANG={'en':('en-IN','ishita'),'hi':('hi-IN','priya'),'pa':('pa-IN','suhani')}
 CONSENT={'en':('I am an automated receptionist following up on your enquiry. This call uses AI speech processing and stores a transcript. Say yes to continue, or no to end.','Please ask your question now.'),'hi':('मैं आपकी पूछताछ के लिए स्वचालित रिसेप्शनिस्ट हूँ। इस कॉल में एआई आवाज़ प्रोसेसिंग और लिखित बातचीत का संग्रह होगा। जारी रखने के लिए हाँ कहें, या नहीं कहें।','कृपया अपना सवाल पूछें।'),'pa':('ਮੈਂ ਤੁਹਾਡੀ ਪੁੱਛਗਿੱਛ ਲਈ ਆਟੋਮੈਟਿਕ ਰਿਸੈਪਸ਼ਨਿਸਟ ਹਾਂ। ਇਸ ਕਾਲ ਵਿੱਚ ਏਆਈ ਆਵਾਜ਼ ਪ੍ਰੋਸੈਸਿੰਗ ਅਤੇ ਲਿਖਤੀ ਗੱਲਬਾਤ ਸੰਭਾਲੀ ਜਾਵੇਗੀ। ਜਾਰੀ ਰੱਖਣ ਲਈ ਹਾਂ ਕਹੋ, ਨਹੀਂ ਤਾਂ ਨਾਂਹ ਕਹੋ।','ਕਿਰਪਾ ਕਰਕੇ ਆਪਣਾ ਸਵਾਲ ਪੁੱਛੋ।')}
+log=logging.getLogger(__name__)
+# Only high-specificity automated greeting phrases; not general mentions of voicemail.
+VOICEMAIL=re.compile(r'\b(?:leave (?:a|your) message (?:after|at) the (?:tone|beep)|you have reached the voicemail|your call has been forwarded to (?:an|the) (?:automatic )?voice message system|the person you are calling is not available)\b',re.I)
 YES={'yes','yes please','हाँ','हां','जी हाँ','जी हां','ਹਾਂ','ਹਾਂ ਜੀ','ਜੀ ਹਾਂ'}
 
 def cfg():
@@ -62,11 +65,23 @@ async def cycle():
     call=str(UUID(r['call_id']));args={'p_business':c['b'],'p_call':call};started=datetime.now(timezone.utc).isoformat()
     ctx=await m.rpc('telephony_sync_context',args)
     if ctx.get('result')!='ok':return 'blocked'
+    if str(ctx.get('refresh_cipher') or '').startswith('imap1:'):
+        if __package__: from . import standard_email
+        else: import standard_email
+        if not standard_email.automatic_enabled() or await m.rpc('standard_calls_approved',{'p_business':c['b']}) is not True:return 'blocked'
+    if str(ctx.get('refresh_cipher') or '').startswith('ms1:') and os.getenv('ENABLE_MICROSOFT_AUTO_EMAIL','').lower()!='true':return 'blocked'
     sync=await gmail.sync_data(c['b'],ctx)
     if sync['checked']!=1 or sync['accepted'] or cfg()!=config or not automation.live_auto():return 'blocked'
     reservation=await m.rpc('telephony_claim',{**args,'p_phone':c['phone'],'p_synced_after':started,'p_capacity':config['capacity'],'p_caller':c['caller']})
     if reservation.get('result')!='ok':return 'blocked'
     sid=None
+    try:
+        if __package__: from . import usage_guard
+        else: import usage_guard
+        await usage_guard.reserve(c['b'],'call',call)
+    except HTTPException:
+        await m.rpc('telephony_not_submitted',args)
+        return 'blocked'
     try:
         if cfg()==config and automation.live_auto() and await m.rpc('telephony_active',{**args,'p_phone':c['phone']}) is True:sid=await dial(c,call)
         else:
@@ -74,7 +89,17 @@ async def cycle():
             return 'blocked'
     except (httpx.HTTPError,ValueError,KeyError,TypeError):pass
     # Unknown provider acceptance remains reserved; never redial an uncertain attempt.
-    await m.rpc('telephony_receipt',{**args,'p_sid':sid})
+    try:
+        receipt=await m.rpc('telephony_receipt',{**args,'p_sid':sid})
+        if receipt.get('result')!='ok':
+            # A verified callback can win the write race. Never submit a second call.
+            current=await m.rpc('telephony_lookup',args)
+            if sid and current.get('provider_sid')==sid:return 'dialing'
+            log.warning('SAGI_CALL receipt_not_saved call=%s',call)
+            return 'uncertain'
+    except Exception:
+        log.warning('SAGI_CALL receipt_write_failed call=%s',call)
+        return 'uncertain'
     return 'dialing' if sid else 'uncertain'
 
 async def reconcile_next():
@@ -82,7 +107,10 @@ async def reconcile_next():
     if not config:return 'disabled'
     r=await gmail.core().rpc('telephony_reconcile_next',{})
     if r.get('result')!='ok':return 'idle'
-    await reconcile(scoped(config,r['business_id']),str(UUID(r['call_id'])))
+    result=await reconcile(scoped(config,r['business_id']),str(UUID(r['call_id'])))
+    if result.get('result')!='ok':
+        log.warning('SAGI_CALL reconciliation_rejected')
+        return 'pending_verification'
     return 'checked'
 
 async def reconcile(c,call):
@@ -91,8 +119,9 @@ async def reconcile(c,call):
     sid=r['provider_sid'];d=await details(c,sid)
     # Never trust callback body, which is only a wake-up signal. Read authoritative provider record.
     if d.get('CustomField')!=call:raise HTTPException(409,'Provider metadata mismatch')
-    status=d.get('Status');duration=d.get('ConversationDuration') or 0
-    if status not in ('queued','in-progress','completed','failed','busy','no-answer') or isinstance(duration,bool):raise ValueError('Invalid provider state')
+    status=d.get('Status');duration=d.get('ConversationDuration')
+    if duration is None or duration=='':duration=0
+    if status not in ('queued','in-progress','completed','failed','busy','no-answer') or not (type(duration) is int or isinstance(duration,str) and re.fullmatch(r'[0-9]{1,4}',duration)):raise ValueError('Invalid provider state')
     duration=int(duration)
     if not 0<=duration<=3600:raise ValueError('Invalid duration')
     return await m.rpc('telephony_status',{**args,'p_sid':sid,'p_status':status,'p_duration':duration})
@@ -207,7 +236,8 @@ async def play(ws,c,lang,stream,text,mark,guard):
 async def listen(ws,stream):
     turn=AudioTurn();end=time.monotonic()+15
     while time.monotonic()<end:
-        ev=await read_event(ws,max(.1,end-time.monotonic()))
+        try:ev=await read_event(ws,max(.1,end-time.monotonic()))
+        except asyncio.TimeoutError:return b'' # Do not interpret a truncated utterance as consent.
         if ev.get('event')=='stop':raise WebSocketDisconnect(1000)
         if ev.get('stream_sid')!=stream or ev.get('event')!='media':continue
         pcm=base64.b64decode(ev['media']['payload'],validate=True);audio=turn.feed(pcm)
@@ -243,7 +273,10 @@ async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
         if not await guard():outcome='interrupted';return
         answer=await recognize(c,lang,audio) if audio else ''
         if not positive(answer):
-            outcome='stop_requested' if voice.STOP.search(answer) else 'declined';return
+            # No transcript is kept before affirmative consent. Silence and a voicemail
+            # greeting are unavailable, not consent or a customer opt-out.
+            outcome='unavailable' if not answer or VOICEMAIL.search(answer) else 'stop_requested' if voice.STOP.search(answer) else 'declined'
+            return
         consented=True;turns=[{'speaker':'assistant','text':intro},{'speaker':'customer','text':answer}]
         await play(ws,c,lang,stream,prompt,'question',guard)
         for i in range(3):
@@ -251,9 +284,11 @@ async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
             audio=await listen(ws,stream)
             if not await guard():outcome='interrupted';return
             q=await recognize(c,lang,audio) if audio else ''
-            if not q:outcome='unavailable';return
+            if not q or VOICEMAIL.search(q):outcome='unavailable';return
             turns.append({'speaker':'customer','text':q})
             if voice.STOP.search(q):outcome='stop_requested';return
+            # A pause or reply arriving while speech recognition runs must not start AI work.
+            if not await guard():outcome='interrupted';return
             result=await voice.conversation(voice.Conversation(language=lang,customer_available=True,questions=[q]),ctx['knowledge'],(c['b'],'voice:'+call+':'+str(i)),context=ctx.get('context'),history=turns[:-1]);outcome=result['outcome']
             response=result['transcript'][2]['text']
             # Keep short; exact evidence only. Save what was successfully played, not speculative answers.
@@ -268,7 +303,11 @@ async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
         if outcome not in ('needs_you','stop_requested'):outcome='error'
     finally:
         if claimed:
-            try:await m.rpc('telephony_finish',{**args,'p_sid':sid,'p_outcome':outcome,'p_cipher':encrypted(c,call,turns) if consented else None,'p_questions':answered})
-            except Exception:pass # operator reconciles; do not replay speech or dial
+            try:
+                saved=await m.rpc('telephony_finish',{**args,'p_sid':sid,'p_outcome':outcome,'p_cipher':encrypted(c,call,turns) if consented else None,'p_questions':answered})
+                if saved.get('result')!='ok':log.error('SAGI_CALL finish_rejected call=%s outcome=%s',call,outcome)
+            except Exception:
+                # Never retry an external call or speech; failed persistence needs review.
+                log.error('SAGI_CALL finish_write_failed call=%s outcome=%s',call,outcome)
         try:await ws.close()
         except RuntimeError:pass

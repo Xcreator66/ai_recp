@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Request, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator, model_validator, ValidationError
 
-app = FastAPI(title='AI Business Receptionist', version='1.0.3', docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='Sagi', version='1.1.0-rc4.9', docs_url=None, redoc_url=None, openapi_url=None)
 MAX_BODY = 24_576
 
 class Enquiry(BaseModel):
@@ -77,7 +77,7 @@ async def user_id(authorization):
     except (httpx.HTTPError,ValueError,KeyError): raise HTTPException(503,'Authentication unavailable')
 
 @app.get('/health')
-async def health(): return {'version':'1.0.3','live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
+async def health(): return {'version':'1.1.0-rc4.9','live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
 
 async def manage(business_id, action, auth):
     uid=await user_id(auth)
@@ -124,6 +124,9 @@ if __package__:
 else:
     from gmail import router as gmail_router
 app.include_router(gmail_router)
+if __package__: from .universal_email import router as email_router
+else: from universal_email import router as email_router
+app.include_router(email_router)
 
 if __package__:
     from .email_engine import router as email_router
@@ -166,3 +169,25 @@ if __package__:
 else:
     from admin import router as admin_router
 app.include_router(admin_router)
+
+if __package__: from .email_recovery import router as recovery_router
+else: from email_recovery import router as recovery_router
+app.include_router(recovery_router)
+
+if __package__: from .public_website import router as public_website_router
+else: from public_website import router as public_website_router
+app.include_router(public_website_router)
+
+if __package__: from .account_lifecycle import router as account_router
+else: from account_lifecycle import router as account_router
+app.include_router(account_router)
+
+if __package__:
+    from .operations import router as operations_router
+else:
+    from operations import router as operations_router
+app.include_router(operations_router)
+
+if __package__: from . import standard_email
+else: import standard_email
+app.include_router(standard_email.router)
