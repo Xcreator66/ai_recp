@@ -12,7 +12,14 @@ if __package__:
 else:
     import gmail
 router=APIRouter()
-ASSETS=Path(__file__).resolve().parent.parent/'admin'
+# Full release layout and flattened deployment layout are both supported.
+HERE=Path(__file__).resolve().parent
+ASSETS=HERE/'admin_assets' if (HERE/'admin_assets').is_dir() else HERE.parent/'admin'
+
+def asset_file(name):
+    path=ASSETS/name
+    if not path.is_file():raise HTTPException(503,'Administration assets unavailable')
+    return path
 
 def enabled():return os.getenv('ENABLE_PLATFORM_ADMIN','').lower()=='true'
 async def actor(auth):
@@ -60,11 +67,11 @@ class Action(BaseModel):
 @router.get('/admin')
 async def page():
     if not enabled():raise HTTPException(404,'Admin disabled')
-    return FileResponse(ASSETS/'index.html',headers={'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'})
+    return FileResponse(asset_file('index.html'),headers={'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'})
 @router.get('/admin/assets/{name}')
 async def asset(name:Literal['app.js','style.css']):
     if not enabled():raise HTTPException(404,'Admin disabled')
-    return FileResponse(ASSETS/name,headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+    return FileResponse(asset_file(name),headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 @router.get('/admin/api/dashboard')
 async def dashboard(offset:Annotated[int,Query(ge=0,le=1000000)]=0,authorization:Annotated[str|None,Header()]=None):
     uid=await actor(authorization)

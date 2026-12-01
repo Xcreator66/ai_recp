@@ -8,12 +8,12 @@ else: import gmail
 log = logging.getLogger('sagi.usage')
 
 async def reserve(business, kind, source):
-    # Explicit rollout flag; leave all external actions off until this is enabled.
+    # Explicit rollout gate; disabled protection blocks paid operations.
     if os.getenv('ENABLE_USAGE_GUARD','').lower() != 'true':
-        return
+        raise HTTPException(503, 'Usage protection disabled; no new action submitted')
     try:
         if kind not in ('ai','email','call'): raise ValueError('invalid kind')
-        result = await gmail.core().rpc('usage_reserve', {
+        result = await gmail.core().rpc('usage_reserve_rc5', {
             'p_business': str(UUID(str(business))), 'p_kind': kind,
             'p_source': str(UUID(str(source)))})
     except Exception:

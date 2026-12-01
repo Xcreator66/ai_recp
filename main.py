@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -10,7 +12,17 @@ from fastapi import FastAPI, HTTPException, Request, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator, model_validator, ValidationError
 
-app = FastAPI(title='Sagi', version='1.1.0-rc4.9', docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(app):
+    if __package__: from . import call_results
+    else: import call_results
+    task=asyncio.create_task(call_results.replay_loop()) if os.getenv('VOICE_RESULT_SPOOL_DIR') else None
+    try:yield
+    finally:
+        if task:
+            task.cancel();await asyncio.gather(task,return_exceptions=True)
+
+app = FastAPI(title='Sagi', version='1.1.0-rc5', docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
 MAX_BODY = 24_576
 
 class Enquiry(BaseModel):
@@ -77,7 +89,7 @@ async def user_id(authorization):
     except (httpx.HTTPError,ValueError,KeyError): raise HTTPException(503,'Authentication unavailable')
 
 @app.get('/health')
-async def health(): return {'version':'1.1.0-rc4.9','live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
+async def health(): return {'version':'1.1.0-rc5','live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
 
 async def manage(business_id, action, auth):
     uid=await user_id(auth)

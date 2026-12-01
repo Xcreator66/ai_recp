@@ -53,7 +53,7 @@ async def select_evidence(ctx):
     # The server sets this tuple for both test and real draft operations.
     guard=ctx.get('_usage_guard')
     if guard: await usage_guard.reserve(guard[0],'ai',guard[1])
-    elif os.getenv('ENABLE_USAGE_GUARD','').lower()=='true': raise HTTPException(503,'Missing usage reservation context')
+    else: raise HTTPException(503,'Missing usage reservation context')
     # No addresses, names, phone numbers, tokens, internal IDs or other tenants in model payload.
     # Free-text enquiries may still contain personal data; provider agreement is required.
     payload={'subject':ctx['lead']['subject'],'enquiry':ctx['lead']['enquiry'],'knowledge':ctx['knowledge'],'messages':[{'direction':m['direction'],'body':m['body'][:12000] if i==len(ctx['messages'][-10:])-1 else m['body'][:4000]} for i,m in enumerate(ctx['messages'][-10:])]}
@@ -137,6 +137,12 @@ async def prepare(data,b):
         parent=(h['subject'][0],h['message-id'][0])
     elif ctx['thread_id']: raise ValueError('unexpected thread')
     return headers,message_payload(data,parent)
+
+@router.post('/workspaces/{business}/drafts/{draft_id}/acknowledge-uncertain')
+async def acknowledge_uncertain(business:UUID,draft_id:UUID,authorization:Annotated[str|None,Header()]=None):
+    m=core();uid=await m.user_id(authorization)
+    result=check_result(await m.rpc('acknowledge_uncertain_email',{'p_user':uid,'p_business':str(business),'p_draft':str(draft_id)}))
+    return gmail.no_cache(result)
 
 @router.post('/workspaces/{business}/drafts/{draft_id}/send')
 async def send(business:UUID,draft_id:UUID,authorization:Annotated[str|None,Header()]=None):

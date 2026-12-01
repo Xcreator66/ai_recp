@@ -7,9 +7,9 @@ import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 if __package__:
-    from . import gmail, voice, automation
+    from . import gmail, voice, automation, call_results
 else:
-    import gmail, voice, automation
+    import gmail, voice, automation, call_results
 router=APIRouter()
 EXOTEL_HOSTS=frozenset(('api.in.exotel.com','api.exotel.com'))
 SAFE_ID=re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -253,7 +253,7 @@ async def listen(ws,stream):
 @router.websocket('/voice/media/{business}/{call}')
 async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
     config=cfg();c=scoped(config,business) if config else None;call=str(call)
-    if not valid(c,call,'media',sig) or not automation.live_auto():await ws.close(code=1008);return
+    if not valid(c,call,'media',sig) or not automation.live_auto() or not call_results.ready():await ws.close(code=1008);return
     await ws.accept();m=gmail.core();args={'p_business':c['b'],'p_call':call};sid=None;claimed=False;consented=False;turns=[];outcome='error';answered=0
     async def guard():return cfg()==config and automation.live_auto() and await m.rpc('telephony_active',{**args,'p_phone':c['phone']}) is True
     try:
@@ -309,11 +309,6 @@ async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
         if outcome not in ('needs_you','stop_requested'):outcome='error'
     finally:
         if claimed:
-            try:
-                saved=await m.rpc('telephony_finish',{**args,'p_sid':sid,'p_outcome':outcome,'p_cipher':encrypted(c,call,turns) if consented else None,'p_questions':answered})
-                if saved.get('result')!='ok':log.error('SAGI_CALL finish_rejected call=%s outcome=%s',call,outcome)
-            except Exception:
-                # Never retry an external call or speech; failed persistence needs review.
-                log.error('SAGI_CALL finish_write_failed call=%s outcome=%s',call,outcome)
+            await call_results.persist({**args,'p_sid':sid,'p_outcome':outcome,'p_cipher':encrypted(c,call,turns) if consented else None,'p_questions':answered},m.rpc)
         try:await ws.close()
         except RuntimeError:pass
