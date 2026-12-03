@@ -145,6 +145,8 @@ async def status(business: UUID, authorization: Auth=None):
     state['can_link'] = wa_configured(cfg)
     state['routes'] = list(routes({str(business): cfg}).get(str(business), {}))
     state['dispatch_enabled'] = dispatch_enabled()
+    state['rc7_campaign_scheduling'] = rc7_scheduling_enabled()
+    state['rc7_campaign_dispatch'] = rc7_dispatch_enabled()
     return gmail.no_cache(state)
 
 
@@ -165,6 +167,8 @@ async def withdraw(business: UUID, body: Address, authorization: Auth=None):
 
 @router.post(ROOT+'/schedule')
 async def schedule(business: UUID, body: Schedule, authorization: Auth=None):
+    if rc7_scheduling_enabled():
+        raise HTTPException(409,'Review and approve the exact campaign audience in the updated app.')
     state = await manage(business, authorization, 'status')
     selected = next((asset for asset in state['assets'] if asset['id'] == str(body.asset_id)), None)
     if not selected:
@@ -257,6 +261,12 @@ async def whatsapp_webhook(request: Request):
     return {'ok':True}
 
 
+def rc7_scheduling_enabled():
+    return all(os.getenv(flag,'').lower()=='true' for flag in ('ENABLE_RC7_REVIEW','ENABLE_RC7_CAMPAIGN_SCHEDULING'))
+
+def rc7_dispatch_enabled():
+    return rc7_scheduling_enabled() and dispatch_enabled() and os.getenv('ENABLE_RC7_CAMPAIGN_DISPATCH','').lower()=='true'
+
 def dispatch_enabled():
     return all(os.getenv(flag,'').lower() == 'true' for flag in ('ENABLE_MARKETING_DISPATCH','ENABLE_USAGE_GUARD'))
 
@@ -300,10 +310,17 @@ async def cycle():
     if not paths:
         return 'not_configured'
     rpc = gmail.core().rpc
+    if rc7_dispatch_enabled():
+        paths['_rc7_approved'] = True
     job = await rpc('marketing_claim', {'p_routes':paths})
     if job['result'] != 'send':
         return job['result']
     receipt = None
+    if job.get('rc7_approved') is True and not rc7_dispatch_enabled():
+        # Never submit an RC7 job after rollout is paused. The reservation is
+        # conservatively retained and this job is not silently retried.
+        await rpc('marketing_finish', {'p_id':job['id'],'p_state':'rejected','p_provider':None})
+        return 'processed'
     try:
         receipt = await submit(job, accounts[job['business']])
         state = 'accepted'

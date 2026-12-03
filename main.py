@@ -221,3 +221,15 @@ if __package__: from .commercial import router as commercial_router
 else: from commercial import router as commercial_router
 app.include_router(commercial_router)
 
+# RC7 review APIs are explicitly opt-in; existing live workers remain RC6.
+if __package__: from . import rc7_api
+else: import rc7_api
+app.include_router(rc7_api.router)
+
+@app.get('/release-capabilities')
+async def release_capabilities():
+    return JSONResponse({'release':'1.1.0-rc7-integration-alpha2',
+        'rc7_review_enabled':rc7_api.enabled(),'rc7_phone_only_intake':rc7_api.phone_only_intake_enabled(),'rc7_dispatch_enabled':False,
+        'rc7_campaign_scheduling':rc7_api.marketing.rc7_scheduling_enabled(),
+        'rc7_campaign_dispatch':rc7_api.marketing.rc7_dispatch_enabled(),
+        'execution_mode':'rc6_unchanged'},headers={'Cache-Control':'no-store'})

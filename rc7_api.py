@@ -1,0 +1,187 @@
+"""Staged owner-facing APIs. Approval can enqueue jobs; only the worker can send."""
+import os
+import re
+from typing import Annotated, Literal
+from uuid import UUID
+from dataclasses import asdict
+from datetime import datetime
+from fastapi import APIRouter, Header, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+if __package__:
+    from . import gmail, marketing
+    from .rc7.phone_first import interpret_preflight
+else:
+    import gmail, marketing
+    from rc7.phone_first import interpret_preflight
+
+router = APIRouter(prefix='/workspaces/{business}/rc7')
+Auth = Annotated[str | None, Header()]
+Channel = Literal['email', 'phone', 'whatsapp']
+MarketingChannel = Literal['email', 'whatsapp']
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+class Preferences(Input):
+    channel_order: list[Channel] = Field(min_length=1,max_length=3)
+    @model_validator(mode='after')
+    def unique(self):
+        if len(set(self.channel_order)) != len(self.channel_order):
+            raise ValueError('Channels must be unique')
+        return self
+
+class MarketingPreview(Input):
+    channels: list[MarketingChannel] = Field(min_length=1,max_length=2)
+    budget_paise: int = Field(strict=True,ge=0,le=100_000_000_000)
+    @model_validator(mode='after')
+    def unique(self):
+        if len(set(self.channels)) != len(self.channels):
+            raise ValueError('Channels must be unique')
+        return self
+
+
+def enabled():
+    return os.getenv('ENABLE_RC7_REVIEW','').lower() == 'true'
+
+async def call(business, authorization, function, expected, **params):
+    if not enabled():
+        raise HTTPException(404, 'RC7 review is not enabled')
+    m = gmail.core()
+    user = await m.user_id(authorization)
+    result = await m.rpc(function, {'p_user':user,'p_business':str(business),**params})
+    if not isinstance(result,dict):
+        raise HTTPException(503,'RC7 database response unavailable')
+    code = result.get('result')
+    if code == 'forbidden': raise HTTPException(403,'Owner access required')
+    if code == 'lead_unavailable': raise HTTPException(404,'Lead unavailable')
+    if code in ('invalid','invalid_order'): raise HTTPException(422,'Invalid request')
+    if code not in expected: raise HTTPException(503,'RC7 review unavailable')
+    return result
+
+@router.get('/preferences')
+async def preferences(business: UUID, authorization: Auth=None):
+    result=await call(business,authorization,'rc7_preferences',('ok',),p_order=None)
+    return gmail.no_cache({**result,'execution_mode':'rc6_unchanged','dispatch_enabled':False})
+
+@router.put('/preferences')
+async def save_preferences(business: UUID, body: Preferences, authorization: Auth=None):
+    result=await call(business,authorization,'rc7_preferences',('ok',),p_order=body.channel_order)
+    return gmail.no_cache({**result,'execution_mode':'rc6_unchanged','dispatch_enabled':False})
+
+@router.post('/marketing/preview')
+async def marketing_preview(business: UUID, body: MarketingPreview, authorization: Auth=None):
+    result=await call(business,authorization,'rc7_marketing_preview',('preview',),p_channels=body.channels,p_budget_paise=body.budget_paise)
+    return gmail.no_cache({**result,'can_dispatch':False})
+
+@router.get('/leads/{lead}/phone-review')
+async def phone_review(business: UUID,lead: UUID, authorization: Auth=None):
+    result=await call(business,authorization,'rc7_phone_first_preflight',('ok',),p_lead=str(lead))
+    return gmail.no_cache(asdict(interpret_preflight(result)))
+
+@router.get('/leads/{lead}/conversation')
+async def conversation(business: UUID,lead: UUID, authorization: Auth=None):
+    result=await call(business,authorization,'rc7_conversation_context',('ok','unlinked_lead'),p_lead=str(lead))
+    return gmail.no_cache({**result,'history_complete':False,'dispatch_enabled':False})
+
+@router.post('/leads/{lead}/conversation/initialize')
+async def initialize(business: UUID,lead: UUID, authorization: Auth=None):
+    # Self-anchor only. Never accept a client assertion that two identities match.
+    result=await call(business,authorization,'rc7_link_customer',('ok','conflict_review_required'),p_lead=str(lead),p_anchor=str(lead),p_confirmed=False)
+    if result['result']!='ok': raise HTTPException(409,'Existing customer link requires review')
+    return gmail.no_cache({**result,'dispatch_enabled':False})
+
+
+class CampaignReview(Input):
+    asset_id: UUID
+    channel: MarketingChannel
+    scheduled_at: datetime
+    budget_paise: int = Field(strict=True,ge=1,le=100_000_000_000)
+    @model_validator(mode='after')
+    def timezone_required(self):
+        if self.scheduled_at.tzinfo is None or self.scheduled_at.utcoffset() is None:
+            raise ValueError('Scheduled time must include timezone')
+        return self
+
+class CampaignApproval(CampaignReview):
+    approval: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+async def campaign(business, body, authorization, approval=None):
+    if not marketing.rc7_scheduling_enabled():
+        raise HTTPException(404,'RC7 campaign scheduling is not enabled')
+    # Owner-scoped existing RC6 status; never accept a sender/route from the client.
+    state=await marketing.manage(business,authorization,'status')
+    material=next((a for a in state.get('assets',[]) if a.get('id')==str(body.asset_id)),None)
+    if not material: raise HTTPException(404,'Material unavailable')
+    route='email' if body.channel=='email' else 'whatsapp_'+material['kind']
+    route_ready=route in marketing.routes(marketing.settings()).get(str(business),{})
+    if approval is not None and not route_ready:
+        raise HTTPException(409,'Sender route unavailable')
+    allowed=('preview','scheduled','approval_stale','blocked','schedule_conflict','invalid_time','missing','pricing_unavailable','audience_unavailable')
+    result=await call(business,authorization,'rc7_campaign_review',allowed,p_asset=str(body.asset_id),p_channel=body.channel,p_scheduled_at=body.scheduled_at.isoformat(),p_budget_paise=body.budget_paise,p_approval=approval)
+    code=result['result']
+    if code not in ('preview','scheduled'):
+        messages={'approval_stale':'Audience, price or material changed. Review again.', 'blocked':'Campaign budget or commercial eligibility blocked approval.', 'schedule_conflict':'An existing schedule conflicts with this approval.', 'invalid_time':'Choose a future time within one year.', 'missing':'Material unavailable.', 'pricing_unavailable':'Campaign price ceiling not configured.', 'audience_unavailable':'An eligible audience of 1–1000 records is required.'}
+        raise HTTPException(409,messages.get(code,'Campaign review unavailable'))
+    if code=='preview':
+        result={**result,'can_schedule':result.get('can_schedule') is True and route_ready,'route_ready':route_ready}
+    return gmail.no_cache({**result,'external_actions':False,'worker_enabled':marketing.rc7_dispatch_enabled()})
+
+@router.post('/marketing/campaign-review')
+async def review_campaign(business: UUID,body: CampaignReview,authorization: Auth=None):
+    return await campaign(business,body,authorization)
+
+@router.post('/marketing/campaign-approve')
+async def approve_campaign(business: UUID,body: CampaignApproval,authorization: Auth=None):
+    return await campaign(business,body,authorization,body.approval)
+
+
+class PhoneOnlyIntake(Input):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    request_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(min_length=1, max_length=32)
+    subject: str = Field(min_length=1, max_length=200)
+    enquiry: str = Field(min_length=1, max_length=8000)
+
+    @field_validator('phone')
+    @classmethod
+    def normalize_phone(cls, value):
+        n = re.sub(r'[ ()-]', '', value)
+        if re.fullmatch(r'[6-9][0-9]{9}', n): n = '+91' + n
+        elif re.fullmatch(r'91[6-9][0-9]{9}', n): n = '+' + n
+        elif re.fullmatch(r'0[6-9][0-9]{9}', n): n = '+91' + n[1:]
+        if not re.fullmatch(r'\+91[6-9][0-9]{9}', n):
+            raise ValueError('Enter a supported Indian mobile number')
+        return n
+
+    @field_validator('name','subject','enquiry')
+    @classmethod
+    def safe_text(cls, value):
+        if any(ord(c)<32 and c not in '\n\r\t' for c in value):
+            raise ValueError('Invalid text')
+        return value
+
+    @model_validator(mode='after')
+    def valid_request(self):
+        if not self.request_id.int: raise ValueError('Nonzero request ID required')
+        return self
+
+
+def phone_only_intake_enabled():
+    return enabled() and os.getenv('ENABLE_RC7_PHONE_ONLY_INTAKE','').lower() == 'true'
+
+
+@router.post('/leads/phone-only')
+async def phone_only_intake(business: UUID, body: PhoneOnlyIntake, authorization: Auth=None):
+    """Create a held real lead, not customer consent, a provider job, or a charge."""
+    if not phone_only_intake_enabled():
+        raise HTTPException(404, 'Phone-only intake is not enabled')
+    result = await call(business,authorization,'rc7_phone_only_intake',('accepted','duplicate','conflict'),
+        p_request=str(body.request_id),p_name=body.name,p_phone=body.phone,p_subject=body.subject,p_enquiry=body.enquiry)
+    if result['result']=='conflict': raise HTTPException(409,'Request ID already used for different details')
+    try:
+        lead_id = UUID(str(result['lead_id']))
+        if not lead_id.int: raise ValueError('Invalid lead ID')
+    except (KeyError,ValueError,TypeError): raise HTTPException(503,'Phone-only intake receipt unavailable')
+    return gmail.no_cache({'result':result['result'],'lead_id':str(lead_id),'state':'held',
+        'email':None,'dispatch_enabled':False,'external_actions':False})
