@@ -13,6 +13,7 @@ if __package__: from . import gmail
 else: import gmail
 router=APIRouter()
 PRODUCTION='https://api.billdesk.com/payments/ve1_2/'
+UAT='https://uat1.billdesk.com/u2/payments/ve1_2/'
 IST=timezone(timedelta(hours=5,minutes=30))
 
 def core():return gmail.core()
@@ -46,13 +47,22 @@ def unseal(token,c):
 
 def cfg():
     if os.getenv('ENABLE_BILLDESK','').lower()!='true':raise HTTPException(503,'BillDesk payments unavailable')
-    c={k:os.getenv('BILLDESK_'+env,'') for k,env in [('merchant','MERCHANT_ID'),('client','CLIENT_ID'),('enc_kid','ENC_KID'),('sign_kid','SIGN_KID'),('base','PUBLIC_BASE'),('host','CHECKOUT_HOST')]}
-    c['enc']=os.getenv('BILLDESK_ENC_KEY','').encode();c['sign']=os.getenv('BILLDESK_SIGN_KEY','').encode()
+    mode=os.getenv('BILLDESK_ENVIRONMENT','production')
+    if mode not in ('production','uat'):raise HTTPException(503,'Unsupported BillDesk environment')
+    prefix='BILLDESK_' if mode=='production' else 'BILLDESK_UAT_'
+    if mode=='uat':
+        db=urlsplit(os.getenv('SUPABASE_URL',''))
+        staging=os.getenv('BILLDESK_UAT_PROJECT_REF','')
+        if not re.fullmatch(r'[a-z0-9]{20}',staging) or staging=='nxlmobiziqhboubijqgx' or db.scheme!='https' or db.netloc!=staging+'.supabase.co':
+            raise HTTPException(503,'BillDesk UAT requires the designated staging project')
+    c={k:os.getenv(prefix+env,'') for k,env in [('merchant','MERCHANT_ID'),('client','CLIENT_ID'),('enc_kid','ENC_KID'),('sign_kid','SIGN_KID'),('base','PUBLIC_BASE'),('host','CHECKOUT_HOST')]}
+    c['api_base']=UAT if mode=='uat' else PRODUCTION
+    c['enc']=os.getenv(prefix+'ENC_KEY','').encode();c['sign']=os.getenv(prefix+'SIGN_KEY','').encode()
     try:
         u=urlsplit(c['base']);c['base']=c['base'].rstrip('/')
         if not (u.scheme=='https' and u.hostname and not u.username and not u.password and u.path in ('','/') and not u.query and not u.fragment):raise ValueError('base')
         if not (re.fullmatch(r'[A-Za-z0-9]{1,10}',c['merchant']) and all(c[k] for k in ('client','enc_kid','sign_kid')) and len(c['enc'])==32 and len(c['sign'])>=32 and c['enc']!=c['sign']):raise ValueError('keys')
-        if not (re.fullmatch(r'[a-z0-9.-]+\.billdesk\.com',c['host']) and not c['host'].startswith('uat')):raise ValueError('host')
+        if not (re.fullmatch(r'[a-z0-9.-]+\.billdesk\.com',c['host']) and (c['host'].startswith('uat') if mode=='uat' else not c['host'].startswith('uat'))):raise ValueError('host')
     except (ValueError,AssertionError):raise HTTPException(503,'BillDesk configuration incomplete') from None
     return c
 
@@ -75,7 +85,7 @@ def checkout(data,c,order,paise):
 async def provider(c,path,data,trace=None):
     if path not in ('orders/create','transactions/get'):raise ValueError('invalid endpoint')
     async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
-        r=await client.post(PRODUCTION+path,content=seal(data,c),headers={'Content-Type':'application/jose','Accept':'application/jose','BD-Traceid':trace or uuid4().hex,'BD-Timestamp':str(int(datetime.now(timezone.utc).timestamp()))})
+        r=await client.post(c.get('api_base',PRODUCTION)+path,content=seal(data,c),headers={'Content-Type':'application/jose','Accept':'application/jose','BD-Traceid':trace or uuid4().hex,'BD-Timestamp':datetime.now(IST).strftime('%Y%m%d%H%M%S')})
         r.raise_for_status();return unseal(r.text,c)
 
 def auth_result(r):
@@ -128,7 +138,11 @@ async def reconcile(c,r):
     try:
         d=await provider(c,'transactions/get',{'mercid':c['merchant'],'orderid':r['order_id']})
         tx=d.get('transactionid','')
-        if not matches(d,c,r['order_id'],r['amount_paise']) or d.get('auth_status')!='0300' or d.get('transaction_error_type')!='success' or not isinstance(tx,str) or not re.fullmatch(r'[A-Za-z0-9]{14,35}',tx):return 'pending_verification'
+        if not matches(d,c,r['order_id'],r['amount_paise']):return 'pending_verification'
+        if d.get('auth_status')=='0399':
+            observed=await core().rpc('commercial_observe_failure',{'p_order':r['order_id'],'p_amount':r['amount_paise']})
+            return 'failed' if observed is True else 'pending_verification'
+        if d.get('auth_status')!='0300' or d.get('transaction_error_type')!='success' or not isinstance(tx,str) or not re.fullmatch(r'[A-Za-z0-9]{14,35}',tx):return 'pending_verification'
         ok=await core().rpc('billing_confirm_receipt',{'p_order':r['order_id'],'p_amount':r['amount_paise'],'p_tx':tx})
         return 'paid' if ok is True else 'pending_verification'
     except Exception:return 'pending_verification'

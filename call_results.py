@@ -2,10 +2,12 @@
 Only database writes are replayed. The database also holds the workspace if a
 claimed stream has no saved outcome, including if the process/disk is lost.
 """
-import asyncio, base64, json, logging, os, stat, tempfile, time
+import asyncio, base64, json, logging, os, re, stat, tempfile, time
 from pathlib import Path
 from uuid import UUID
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+if os.name == 'posix':
+    import fcntl
 if __package__: from . import gmail
 else: import gmail
 
@@ -14,6 +16,7 @@ MAX_BYTES=160_000
 MAX_FILES=1000
 MAX_AGE=24*3600
 AAD=b'sagi:rc5:call-result:'
+TEMP_NAME = re.compile(r'\.(?:probe|result)-[a-z0-9_]{8}')
 
 def directory():
     raw=os.environ.get('VOICE_RESULT_SPOOL_DIR','')
@@ -40,8 +43,12 @@ def ready():
         if sum(1 for _ in p.iterdir())>=MAX_FILES:return False
         # Test write/fsync before claiming or playing consent audio.
         fd,name=tempfile.mkstemp(prefix='.probe-',dir=p)
-        try:os.fsync(fd)
-        finally:os.close(fd);os.unlink(name)
+        with os.fdopen(fd, 'wb') as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX)
+                os.fsync(probe.fileno())
+            finally:
+                os.unlink(name)
         sync_dir(p);return True
     except (OSError,ValueError,KeyError):return False
 
@@ -53,9 +60,11 @@ def save(payload):
     if len(encrypted)>MAX_BYTES:raise ValueError('Call journal too large')
     fd,tmp=tempfile.mkstemp(prefix='.result-',dir=p)
     try:
-        with os.fdopen(fd,'wb') as f:f.write(encrypted);f.flush();os.fsync(f.fileno())
-        # Atomic publish, without overwriting an existing result.
-        os.link(tmp,target);os.unlink(tmp);sync_dir(p)
+        with os.fdopen(fd,'wb') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(encrypted);f.flush();os.fsync(f.fileno())
+            # Keep the writer lock through atomic publication.
+            os.link(tmp,target);os.unlink(tmp);sync_dir(p)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
     return target
@@ -96,20 +105,66 @@ async def persist(payload,rpc):
         log.error('SAGI_CALL finish_write_failed; manual review required');return 'review'
     return await flush(path,rpc)
 
+def prune_expired_temporaries(folder):
+    """Remove abandoned staging names after the journal's retention window."""
+    cutoff = time.time() - MAX_AGE
+    removed = 0
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if not TEMP_NAME.fullmatch(entry.name):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_mode & 0o077 or info.st_mtime >= cutoff):
+                    continue
+                fd = os.open(entry.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    current = os.fstat(fd)
+                    if (current.st_mtime < cutoff and os.path.samestat(info, current)
+                            and os.path.samestat(current, os.lstat(entry.path))):
+                        os.unlink(entry.path)
+                        removed += 1
+                finally:
+                    os.close(fd)
+            except (FileNotFoundError, BlockingIOError):
+                continue  # Another writer completed or still holds this file.
+            except OSError:
+                log.warning('SAGI_CALL journal_temporary_cleanup_failed')
+    if removed:
+        sync_dir(folder)
+        log.info('SAGI_CALL journal_temporaries_removed count=%d', removed)
+
+
 async def replay_once():
     try:p=directory()
     except OSError:return
+    try:
+        prune_expired_temporaries(p)
+    except OSError:
+        log.warning('SAGI_CALL journal_temporary_cleanup_failed')
     # Bounded, rotating processing; a rejected record cannot starve newer results.
     files=sorted(p.glob('*.pending'))
     if not files:return
     start=int(time.time()//30)*20%len(files)
     for path in (files[start:]+files[:start])[:20]:await flush(path)
 
-async def replay_loop():
+async def heartbeat_loop():
     while True:
         try:
             await gmail.core().rpc('voice_journal_heartbeat',{'p_ready':os.getenv('ENABLE_LIVE_VOICE')=='true' and ready()})
         except Exception:log.error('SAGI_CALL journal_heartbeat_failed')
-        try:await replay_once()
-        except Exception:log.error('SAGI_CALL journal_replay_failed')
         await asyncio.sleep(30)
+
+
+async def replay_loop():
+    heartbeat = asyncio.create_task(heartbeat_loop())
+    try:
+        while True:
+            try:await replay_once()
+            except Exception:log.error('SAGI_CALL journal_replay_failed')
+            await asyncio.sleep(30)
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)

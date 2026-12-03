@@ -255,7 +255,7 @@ async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
     config=cfg();c=scoped(config,business) if config else None;call=str(call)
     if not valid(c,call,'media',sig) or not automation.live_auto() or not call_results.ready():await ws.close(code=1008);return
     await ws.accept();m=gmail.core();args={'p_business':c['b'],'p_call':call};sid=None;claimed=False;consented=False;turns=[];outcome='error';answered=0
-    async def guard():return cfg()==config and automation.live_auto() and await m.rpc('telephony_active',{**args,'p_phone':c['phone']}) is True
+    async def guard():return os.getenv('ENABLE_USAGE_GUARD','').lower()=='true' and cfg()==config and automation.live_auto() and await m.rpc('telephony_active',{**args,'p_phone':c['phone']}) is True
     try:
         ev=await read_event(ws)
         if ev.get('event')=='connected':ev=await read_event(ws)

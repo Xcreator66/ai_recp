@@ -69,7 +69,7 @@ async def page():
     if not enabled():raise HTTPException(404,'Admin disabled')
     return FileResponse(asset_file('index.html'),headers={'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'})
 @router.get('/admin/assets/{name}')
-async def asset(name:Literal['app.js','style.css']):
+async def asset(name:Literal['app.js','style.css','commercial.js','customer.js']):
     if not enabled():raise HTTPException(404,'Admin disabled')
     return FileResponse(asset_file(name),headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 @router.get('/admin/api/dashboard')

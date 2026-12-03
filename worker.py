@@ -15,12 +15,14 @@ if __package__:
     from . import gmail, email_recovery
     from .telephony import cycle as voice_cycle, reconcile_next, cfg as voice_config
     from .notifications import cycle as notification_cycle
+    from .marketing import cycle as marketing_cycle
     from .billing import cycle as billing_cycle
 else:
     from automation import cycle
     import gmail, email_recovery
     from telephony import cycle as voice_cycle, reconcile_next, cfg as voice_config
     from notifications import cycle as notification_cycle
+    from marketing import cycle as marketing_cycle
     from billing import cycle as billing_cycle
 
 log = logging.getLogger('receptionist.worker')
@@ -94,6 +96,10 @@ class Supervisor:
             finally:state.started=0.0
             await wait(self.stop,seconds+random.uniform(0,1))
         self.stop.set()
+    async def purge_inbound(self):
+        await gmail.core().rpc('number_purge', {})
+        await gmail.core().rpc('media_purge', {})
+
     async def notify(self):
         email=self.states.get('email',LoopState()).healthy()
         voices=[s for k,s in self.states.items() if k.startswith('voice_')]
@@ -106,6 +112,8 @@ class Supervisor:
         jobs=[('email',cycle,15,('processed',),2),('receipts',reconcile_next,5,('checked',),1),
               ('notifications',self.notify,30,(),2),('billing',billing_cycle,60,(),2),
               ('recovery',self.recover,60,(),2),('email_monitor',email_recovery.cycle,30,('checked',),5)]
+        jobs.append(('marketing',marketing_cycle,15,('processed',),2))
+        jobs.append(('inbound_retention', self.purge_inbound, 3600, (), 2))
         jobs += [(f'voice_{i}',voice_cycle,5,('dialing',),1) for i in range(count)]
         self.states={name:LoopState() for name,*_ in jobs}
         if not await self.renew():raise RuntimeError('Worker lease unavailable; another worker may be running')

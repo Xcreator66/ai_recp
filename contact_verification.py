@@ -30,16 +30,19 @@ async def issue(site,event,email):
     # Never retry an uncertain provider delivery. Keep the lead held for manual review.
     try:
         cfg=settings()
-        if cfg is None: return False
+        if cfg is None or os.getenv('ENABLE_USAGE_GUARD','').lower()!='true': return False
         key,sender,secret=cfg
         code=f'{secrets.randbelow(100_000_000):08d}'
-        reserved=await core().rpc('public_email_reserve',{'p_site':str(site),'p_event':str(event),'p_email':email,'p_recipient_hash':digest(secret,'recipient:v1:'+email.lower()),'p_code_hash':proof(secret,site,event,code)})
+        reserved=await core().rpc('public_email_reserve_rc6',{'p_site':str(site),'p_event':str(event),'p_email':email,'p_recipient_hash':digest(secret,'recipient:v1:'+email.lower()),'p_code_hash':proof(secret,site,event,code)})
         if reserved.get('result')!='reserved': return False
         async with httpx.AsyncClient(timeout=5,follow_redirects=False) as client:
             r=await client.post(URL,headers={'Authorization':'Bearer '+key,'Idempotency-Key':f'sagi-verify/{site}/{event}'},json={'from':sender,'to':[email],'subject':'Confirm your enquiry email','text':f'Your Sagi enquiry verification code is {code}. Enter it on the form you just submitted within 10 minutes. If you did not submit an enquiry, ignore this message. This code does not authorize phone calls.'})
             r.raise_for_status()
             data=r.json()
-            return isinstance(data,dict) and isinstance(data.get('id'),str) and bool(data['id'])
+            accepted = isinstance(data,dict) and isinstance(data.get('id'),str) and bool(data['id'])
+            if accepted:
+                await core().rpc('commercial_record_unit', {'p_business': reserved['business_id'], 'p_kind': 'verification_email', 'p_source': str(event)})
+            return accepted
     except (HTTPException,httpx.HTTPError,ValueError,AttributeError): return False
 
 class Confirmation(BaseModel):

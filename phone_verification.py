@@ -24,17 +24,20 @@ def proof(secret,site,event,code): return email.digest(secret,f'phone-code:v1:{s
 async def issue(site,event):
     try:
         cfg=settings()
-        if cfg is None: return False
+        if cfg is None or os.getenv('ENABLE_USAGE_GUARD','').lower()!='true': return False
         sid,key,token,host,sender,entity,template,body,secret=cfg
         code=f'{secrets.randbelow(100_000_000):08d}'
-        reserved=await email.core().rpc('public_phone_reserve',{'p_site':str(site),'p_event':str(event),'p_code_hash':proof(secret,site,event,code)})
+        reserved=await email.core().rpc('public_phone_reserve_rc6',{'p_site':str(site),'p_event':str(event),'p_code_hash':proof(secret,site,event,code)})
         phone=reserved.get('phone','')
         if reserved.get('result')!='reserved' or not isinstance(phone,str) or not re.fullmatch(r'\+91[6-9][0-9]{9}',phone): return False
         async with httpx.AsyncClient(timeout=5,follow_redirects=False) as client:
             response=await client.post(f'https://{host}/v1/Accounts/{sid}/Sms/send.json',auth=(key,token),data={'From':sender,'To':phone,'Body':body.replace('{code}',code),'DltEntityId':entity,'DltTemplateId':template,'SMSType':'transactional'})
             response.raise_for_status()
             result=response.json().get('SMSMessage',{})
-            return isinstance(result,dict) and isinstance(result.get('Sid'),str) and bool(result['Sid']) and result.get('Status') in ('queued','sending','submitted','sent')
+            accepted = isinstance(result,dict) and isinstance(result.get('Sid'),str) and bool(result['Sid']) and result.get('Status') in ('queued','sending','submitted','sent')
+            if accepted:
+                await email.core().rpc('commercial_record_unit', {'p_business': reserved['business_id'], 'p_kind': 'sms', 'p_source': str(event)})
+            return accepted
     except (HTTPException,httpx.HTTPError,ValueError,AttributeError,TypeError): return False
 
 

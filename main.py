@@ -22,7 +22,7 @@ async def lifespan(app):
         if task:
             task.cancel();await asyncio.gather(task,return_exceptions=True)
 
-app = FastAPI(title='Sagi', version='1.1.0-rc5', docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
+app = FastAPI(title='Sagi', version='1.1.0-rc6', docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
 MAX_BODY = 24_576
 
 class Enquiry(BaseModel):
@@ -72,7 +72,7 @@ async def rpc(name, params):
         async with httpx.AsyncClient(timeout=10) as client:
             r=await client.post(f'{url}/rest/v1/rpc/{name}',headers={'apikey':service,'Authorization':f'Bearer {service}'},json=params)
             r.raise_for_status()
-            return r.json()
+            return None if r.status_code == 204 else r.json()
     except (httpx.HTTPError,ValueError): raise HTTPException(503,'Database unavailable; retry safely')
 
 async def user_id(authorization):
@@ -89,7 +89,7 @@ async def user_id(authorization):
     except (httpx.HTTPError,ValueError,KeyError): raise HTTPException(503,'Authentication unavailable')
 
 @app.get('/health')
-async def health(): return {'version':'1.1.0-rc5','live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
+async def health(): return {'version':'1.1.0-rc6','live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
 
 async def manage(business_id, action, auth):
     uid=await user_id(auth)
@@ -203,3 +203,21 @@ app.include_router(operations_router)
 if __package__: from . import standard_email
 else: import standard_email
 app.include_router(standard_email.router)
+
+if __package__: from .marketing import router as marketing_router
+else: from marketing import router as marketing_router
+app.include_router(marketing_router)
+if __package__:
+    from . import numbers_service, customer_service
+else:
+    import numbers_service, customer_service
+app.include_router(numbers_service.router)
+app.include_router(customer_service.router)
+if __package__: from . import media_upload
+else: import media_upload
+app.include_router(media_upload.router)
+
+if __package__: from .commercial import router as commercial_router
+else: from commercial import router as commercial_router
+app.include_router(commercial_router)
+

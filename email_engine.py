@@ -69,7 +69,7 @@ async def select_evidence(ctx):
             if metering:
                 if __package__: from . import billing
                 else: import billing
-                await billing.meter(metering[0],metering[1],usage)
+                await billing.meter(metering[0],str(guard[1]),usage)
     return validate_selection(result,ctx)
 
 def check_result(result):
