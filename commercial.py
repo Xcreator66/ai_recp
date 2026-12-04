@@ -4,7 +4,7 @@ from html import escape
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Header, Query
 from fastapi.responses import HTMLResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -111,6 +111,31 @@ async def document(business: UUID, invoice: UUID, authorization: Auth = None):
 async def operator_summary(business: UUID, authorization: Auth = None):
     uid = await admin.actor(authorization)
     return admin.result(await gmail.core().rpc("commercial_admin_summary", {"p_actor": uid, "p_business": str(business)}))
+
+
+class ReservationReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    kind: Literal["ai", "email", "call", "verification_email", "sms", "marketing_email", "whatsapp", "media_upload", "media_download"]
+    source_id: UUID
+    exclusive_tax_bps: Annotated[int, Field(strict=True, ge=0, le=10000)]
+    reference: str = Field(min_length=5, max_length=150)
+
+
+@router.get("/admin/api/workspaces/{business}/commercial/reservations")
+async def open_reservations(business: UUID, offset: Annotated[int, Query(ge=0, le=2147483647)] = 0, authorization: Auth = None):
+    uid = await admin.actor(authorization)
+    return admin.result(await gmail.core().rpc("rc7_reservation_review", {
+        "p_actor": uid, "p_business": str(business), "p_offset": offset,
+    }))
+
+
+@router.post("/admin/api/workspaces/{business}/commercial/reservations")
+async def reconcile_reservation(business: UUID, body: ReservationReceipt, authorization: Auth = None):
+    uid = await admin.actor(authorization)
+    return admin.result(await gmail.core().rpc("rc7_reconcile_reservation", {
+        "p_actor": uid, "p_business": str(business), "p_kind": body.kind, "p_source": str(body.source_id),
+        "p_exclusive_tax_bps": body.exclusive_tax_bps, "p_reference": body.reference,
+    }))
 
 
 @router.post("/admin/api/workspaces/{business}/commercial")

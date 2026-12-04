@@ -83,7 +83,7 @@ INFO = re.compile(r'\b(?:catalog(?:ue)?|brochure|specifications|product details|
 INTEREST = re.compile(r'\b(?:interested|would like to buy|want to order|want to purchase)\b')
 
 
-def _intent(text: str):
+def classify_intent(text: str):
     normalized = ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
     if normalized.rstrip('.!') == 'stop' or STOP.search(normalized):
         return 'optout_candidate'
@@ -118,7 +118,7 @@ def review_reply(reply: Reply, context: Context, deliveries: list[Delivery], now
         or not _aware(reply.received_at) or reply.received_at > now
         or not isinstance(reply.text, str) or not 1 <= len(reply.text.strip()) <= 4096):
         return Review('quarantine', 'unverified_or_invalid_reply')
-    intent = _intent(reply.text)
+    intent = classify_intent(reply.text)
     if intent == 'optout_candidate':
         return Review('suppression_review', 'explicit_optout_candidate', intent)
     if context.suppressed is not False or context.owner_paused is not False:

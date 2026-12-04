@@ -22,7 +22,11 @@ async def lifespan(app):
         if task:
             task.cancel();await asyncio.gather(task,return_exceptions=True)
 
-app = FastAPI(title='Sagi', version='1.1.0-rc7-integration-alpha3', docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
+APP_VERSION = '1.1.0-rc7-development'
+app = FastAPI(title='Sagi', version=APP_VERSION, docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
+if __package__: from .request_trace import RequestTrace
+else: from request_trace import RequestTrace
+app.add_middleware(RequestTrace)
 MAX_BODY = 24_576
 
 class Enquiry(BaseModel):
@@ -89,7 +93,7 @@ async def user_id(authorization):
     except (httpx.HTTPError,ValueError,KeyError): raise HTTPException(503,'Authentication unavailable')
 
 @app.get('/health')
-async def health(): return {'version':'1.1.0-rc7-integration-alpha3','live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
+async def health(): return {'version':APP_VERSION,'live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
 
 async def manage(business_id, action, auth):
     uid=await user_id(auth)
@@ -225,13 +229,24 @@ app.include_router(commercial_router)
 if __package__: from . import rc7_api
 else: import rc7_api
 app.include_router(rc7_api.router)
+if __package__:
+    from .rc7 import phone_proof
+else:
+    from rc7 import phone_proof
+app.include_router(phone_proof.router)
 
 @app.get('/release-capabilities')
 async def release_capabilities():
-    return JSONResponse({'release':'1.1.0-rc7-integration-alpha3',
-        'rc7_review_enabled':rc7_api.enabled(),'rc7_phone_only_intake':rc7_api.phone_only_intake_enabled(),'rc7_dispatch_enabled':False,
+    if __package__: from . import telephony
+    else: import telephony
+    registered = telephony.independent_enabled()
+    return JSONResponse({'release':APP_VERSION,
+        'rc7_review_enabled':rc7_api.enabled(),'rc7_phone_only_intake':rc7_api.phone_only_intake_enabled(),'rc7_dispatch_enabled':registered and telephony.cfg() is not None,
+        'rc7_phone_planning':rc7_api.phone_planning_enabled(),
+        'rc7_phone_proof':phone_proof.enabled() and rc7_api.phone_only_intake_enabled(),
+        'rc7_email_only_intake':rc7_api.email_only_intake_enabled(),
         'rc7_campaign_scheduling':rc7_api.marketing.rc7_scheduling_enabled(),
         'rc7_campaign_dispatch':rc7_api.marketing.rc7_dispatch_enabled(),
         'rc7_usage_api':rc7_api.enabled(),'rc7_verified_review_api':rc7_api.phone_only_intake_enabled(),
-        'rc7_phone_dispatch_adapter_present':True,'rc7_phone_worker_registered':False,
-        'execution_mode':'rc6_unchanged'},headers={'Cache-Control':'no-store'})
+        'rc7_phone_dispatch_adapter_present':True,'rc7_phone_worker_registered':registered,
+        'execution_mode':'independent_phone_configured' if registered else 'rc6_unchanged'},headers={'Cache-Control':'no-store'})

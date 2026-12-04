@@ -35,6 +35,20 @@ def cfg():
 def scoped(c,b,phone=None,caller=None):
     return {**c,'b':str(UUID(str(b))),'phone':phone,'caller':caller}
 
+def independent_enabled():
+    return all(os.getenv(key, '').lower() == 'true' for key in
+               ('ENABLE_RC7_PHONE_DISPATCH', 'ENABLE_RC7_EXOTEL_ADAPTER', 'ENABLE_USAGE_GUARD', 'ENABLE_LIVE_VOICE'))
+
+
+def receipt_config():
+    """Read-only provider credentials, available to verified operator recovery while dialing is stopped."""
+    account = os.getenv('EXOTEL_ACCOUNT_SID', '')
+    host = os.getenv('EXOTEL_VOICE_HOST', 'api.in.exotel.com').strip().lower()
+    key, token = os.getenv('EXOTEL_API_KEY'), os.getenv('EXOTEL_API_TOKEN')
+    if not SAFE_ID.fullmatch(account) or host not in EXOTEL_HOSTS or not key or not token:
+        return None
+    return {'account': account, 'host': host, 'key': key, 'token': token}
+
 def signature(c,call,purpose):return hmac.new(c['secret'],f"voice-v1:{purpose}:{c['b']}:{call}".encode(),hashlib.sha256).hexdigest()
 def valid(c,call,purpose,sig):return c is not None and len(sig)==64 and hmac.compare_digest(signature(c,call,purpose),sig)
 def provider_url(c):
@@ -127,7 +141,10 @@ async def reconcile(c,call):
     # Never trust callback body, which is only a wake-up signal. Read authoritative provider record.
     if d.get('CustomField')!=call:raise HTTPException(409,'Provider metadata mismatch')
     status=d.get('Status');duration=d.get('ConversationDuration')
-    if duration is None or duration=='':duration=0
+    if duration is None or duration=='':
+        if r.get('rc7_independent') is True and status in ('completed','failed','busy','no-answer'):
+            raise ValueError('Final provider duration unavailable')
+        duration=0
     if status not in ('queued','in-progress','completed','failed','busy','no-answer') or not (type(duration) is int or isinstance(duration,str) and re.fullmatch(r'[0-9]{1,4}',duration)):raise ValueError('Invalid provider state')
     duration=int(duration)
     if not 0<=duration<=3600:raise ValueError('Invalid duration')
@@ -254,9 +271,11 @@ async def listen(ws,stream):
 @router.websocket('/voice/media/{business}/{call}')
 async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
     config=cfg();c=scoped(config,business) if config else None;call=str(call)
-    if not valid(c,call,'media',sig) or not automation.live_auto() or not call_results.ready():await ws.close(code=1008);return
+    if not valid(c,call,'media',sig) or not (automation.live_auto() or independent_enabled()) or not call_results.ready():await ws.close(code=1008);return
     await ws.accept();m=gmail.core();args={'p_business':c['b'],'p_call':call};sid=None;claimed=False;consented=False;turns=[];outcome='error';answered=0
-    async def guard():return os.getenv('ENABLE_USAGE_GUARD','').lower()=='true' and cfg()==config and automation.live_auto() and await m.rpc('telephony_active',{**args,'p_phone':c['phone']}) is True
+    async def guard():
+        mode_enabled = independent_enabled() if c.get('rc7_independent') else automation.live_auto()
+        return os.getenv('ENABLE_USAGE_GUARD','').lower()=='true' and cfg()==config and mode_enabled and await m.rpc('telephony_active',{**args,'p_phone':c['phone']}) is True
     try:
         ev=await read_event(ws)
         if ev.get('event')=='connected':ev=await read_event(ws)
@@ -267,7 +286,7 @@ async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
         for _ in range(10):
             record=await m.rpc('telephony_lookup',args)
             if record.get('provider_sid')==sid and PHONE.fullmatch(record.get('phone') or ''):
-                c['phone']=record['phone'];break
+                c['phone']=record['phone'];c['rc7_independent']=record.get('rc7_independent') is True;break
             await asyncio.sleep(.3)
         else:raise ValueError('Unverified call')
         d=await details(c,sid)

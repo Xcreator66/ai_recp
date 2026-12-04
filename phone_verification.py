@@ -12,10 +12,24 @@ def settings():
     if os.getenv('ENABLE_PUBLIC_PHONE_VERIFICATION','').lower()!='true': return None
     ec=email.settings()
     if not ec: raise HTTPException(503,'Phone verification unavailable')
+    return sms_config(ec[2])
+
+
+def sms_config(secret):
     sid,key,token,host,sender,entity,template,body=[os.getenv(k,'').strip() for k in ('EXOTEL_ACCOUNT_SID','EXOTEL_API_KEY','EXOTEL_API_TOKEN','VERIFICATION_SMS_HOST','VERIFICATION_SMS_SENDER','VERIFICATION_SMS_DLT_ENTITY','VERIFICATION_SMS_DLT_TEMPLATE','VERIFICATION_SMS_BODY')]
     if (not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',sid) or not key or not token or host not in ('api.exotel.com','api.in.exotel.com') or not re.fullmatch(r'[A-Za-z0-9]{6}',sender) or not re.fullmatch(r'[0-9]{5,32}',entity) or not re.fullmatch(r'[0-9]{5,32}',template) or body.count('{code}')!=1 or len(body)>150 or not body.isascii()):
         raise HTTPException(503,'Phone verification unavailable')
-    return sid,key,token,host,sender,entity,template,body,ec[2]
+    if len(secret)<43: raise HTTPException(503,'Phone verification unavailable')
+    return sid,key,token,host,sender,entity,template,body,secret
+
+
+async def send_code(config, phone, code):
+    sid,key,token,host,sender,entity,template,body,_=config
+    async with httpx.AsyncClient(timeout=5,follow_redirects=False) as client:
+        response=await client.post(f'https://{host}/v1/Accounts/{sid}/Sms/send.json',auth=(key,token),data={'From':sender,'To':phone,'Body':body.replace('{code}',code),'DltEntityId':entity,'DltTemplateId':template,'SMSType':'transactional'})
+        response.raise_for_status()
+        result=response.json().get('SMSMessage',{})
+        return isinstance(result,dict) and isinstance(result.get('Sid'),str) and bool(result['Sid']) and result.get('Status') in ('queued','sending','submitted','sent')
 
 
 def proof(secret,site,event,code): return email.digest(secret,f'phone-code:v1:{site}:{event}:{code}')
@@ -25,24 +39,30 @@ async def issue(site,event):
     try:
         cfg=settings()
         if cfg is None or os.getenv('ENABLE_USAGE_GUARD','').lower()!='true': return False
-        sid,key,token,host,sender,entity,template,body,secret=cfg
+        secret=cfg[8]
         code=f'{secrets.randbelow(100_000_000):08d}'
         reserved=await email.core().rpc('public_phone_reserve_rc6',{'p_site':str(site),'p_event':str(event),'p_code_hash':proof(secret,site,event,code)})
         phone=reserved.get('phone','')
         if reserved.get('result')!='reserved' or not isinstance(phone,str) or not re.fullmatch(r'\+91[6-9][0-9]{9}',phone): return False
-        async with httpx.AsyncClient(timeout=5,follow_redirects=False) as client:
-            response=await client.post(f'https://{host}/v1/Accounts/{sid}/Sms/send.json',auth=(key,token),data={'From':sender,'To':phone,'Body':body.replace('{code}',code),'DltEntityId':entity,'DltTemplateId':template,'SMSType':'transactional'})
-            response.raise_for_status()
-            result=response.json().get('SMSMessage',{})
-            accepted = isinstance(result,dict) and isinstance(result.get('Sid'),str) and bool(result['Sid']) and result.get('Status') in ('queued','sending','submitted','sent')
-            if accepted:
-                await email.core().rpc('commercial_record_unit', {'p_business': reserved['business_id'], 'p_kind': 'sms', 'p_source': str(event)})
-            return accepted
+        accepted=await send_code(cfg,phone,code)
+        if accepted:
+            await email.core().rpc('commercial_record_unit', {'p_business': reserved['business_id'], 'p_kind': 'sms', 'p_source': str(event)})
+        return accepted
     except (HTTPException,httpx.HTTPError,ValueError,AttributeError,TypeError): return False
 
 
 async def release(site,event):
     # Deployment-wide switch AND operator-approved site in SQL, plus financial and consent gates.
+    phone_flags = ('ENABLE_PUBLIC_VERIFIED_RELEASE','ENABLE_PUBLIC_BOT_CHECK','ENABLE_USAGE_GUARD',
+                   'ENABLE_PUBLIC_EMAIL_VERIFICATION','ENABLE_PUBLIC_PHONE_VERIFICATION',
+                   'ENABLE_RC7_REVIEW','ENABLE_RC7_PHONE_PLANNING')
+    if all(os.getenv(k,'').lower()=='true' for k in phone_flags):
+        try:
+            outcome=await email.core().rpc('rc7_website_phone_release',{'p_site':str(site),'p_event':str(event)})
+            if outcome.get('result')!='other_channel':
+                return outcome.get('result')=='released'
+        except (HTTPException,httpx.HTTPError,ValueError,AttributeError):
+            return False
     if not all(os.getenv(k,'').lower()=='true' for k in ('ENABLE_PUBLIC_VERIFIED_RELEASE','ENABLE_USAGE_GUARD','ENABLE_PUBLIC_EMAIL_VERIFICATION','ENABLE_PUBLIC_BOT_CHECK','ENABLE_LIVE_EMAIL','ENABLE_AUTO_EMAIL')): return False
     try:
         if not email.settings(): return False

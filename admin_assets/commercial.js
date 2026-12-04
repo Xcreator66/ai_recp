@@ -55,7 +55,7 @@ async function showCommercial(id) {
     metric('Recorded expenses', money(ledger.recorded_expenses_paise)),
     metric('Cash revenue excluding tax', money(ledger.net_revenue_paise)),
     metric('Margin after recorded expenses', money(ledger.net_margin_paise)),
-    metric('Recorded margin', ledger.net_margin_percent == null ? '—' : Number(ledger.net_margin_percent).toFixed(2) + '%'));
+    metric('Recorded margin', ledger.net_margin_percent == null ? 'â€”' : Number(ledger.net_margin_percent).toFixed(2) + '%'));
   host.append(node('h3', 'Commercial controls'), data);
   if (ledger.valid_until) host.append(node('p', 'Access through ' + new Date(ledger.valid_until).toLocaleString()));
   const send = async (section, payload) => {
@@ -66,6 +66,38 @@ async function showCommercial(id) {
   operatorForm(host, 'Record a provider expense', [
     ['Amount in paise', 'amount_paise', 'number'], ['Unique expense reference', 'reference', 'text'],
   ], values => send('commercial', { ...values, action: 'expense' }));
+  const review = node('details', '');
+  review.append(node('summary', 'Review unsettled reservations'));
+  const rows = node('div', '');
+  const load = node('button', 'Load reservations');
+  const next = node('button', 'Next 50');
+  let offset = 0;
+  next.hidden = true;
+  const page = async position => {
+    const state = await api(path + '/commercial/reservations?offset=' + position);
+    if (selected?.id !== id) return;
+    offset = position;
+    rows.replaceChildren(node('p', state.open_count + ' open, ' + state.unpriced_count +
+      ' without a known amount, ' + money(state.prior_month_known_paise) + ' known from earlier months'));
+    for (const row of state.items) {
+      const item = node('section', '');
+      item.append(node('p', [row.kind, row.source_id, new Date(row.reserved_at).toLocaleDateString(),
+        row.reserved_paise == null ? 'Amount unknown' : money(row.reserved_paise)].join(' / ')));
+      if (row.reserved_paise != null) {
+        operatorForm(item, 'Match a confirmed charge', [
+          ['Exclusive tax in basis points from the original authorization (0 for tax included)', 'tax', 'number'],
+        ], value => send('commercial/reservations', {
+          kind: row.kind, source_id: row.source_id, exclusive_tax_bps: value.tax, reference: value.reason,
+        }));
+      }
+      rows.append(item);
+    }
+    next.hidden = position + state.items.length >= state.open_count;
+  };
+  load.onclick = () => safe(() => page(0));
+  next.onclick = () => safe(() => page(offset + 50));
+  review.append(load, rows, next);
+  host.append(review);
   operatorForm(host, 'Set complimentary access', [
     ['Access ends at local time', 'until', 'datetime-local'],
   ], values => send('commercial', { ...values, action: 'complimentary', until: new Date(values.until).toISOString() }));

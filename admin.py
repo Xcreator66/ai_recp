@@ -37,6 +37,33 @@ def result(data):
     if data.get('result')!='ok':raise HTTPException({'forbidden':403,'missing':404,'blocked':409}.get(data.get('result'),503),'Admin request rejected')
     return JSONResponse(data,headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
+
+class CallReceipt(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    sid: str = Field(pattern=r'^[A-Za-z0-9_-]{1,128}$')
+
+
+@router.post('/admin/api/workspaces/{business}/calls/{call}/reconcile')
+async def reconcile_call(business: UUID, call: UUID, body: CallReceipt, authorization: Annotated[str|None,Header()]=None):
+    if __package__: from . import telephony
+    else: import telephony
+    uid = await actor(authorization)
+    rpc = gmail.core().rpc
+    params = {'p_actor': uid, 'p_business': str(business), 'p_call': str(call)}
+    result(await rpc('rc7_phone_operator_receipt', {**params, 'p_sid': None}))
+    config = telephony.receipt_config()
+    if config is None:
+        raise HTTPException(503, 'Provider lookup unavailable')
+    scoped = telephony.scoped(config, business)
+    try:
+        data = await telephony.details(scoped, body.sid)
+        if data.get('CustomField') != str(call):
+            raise HTTPException(409, 'Provider record belongs to a different call')
+        result(await rpc('rc7_phone_operator_receipt', {**params, 'p_sid': body.sid}))
+        return result(await telephony.reconcile(scoped, str(call)))
+    except (telephony.httpx.HTTPError, ValueError, TypeError, KeyError):
+        raise HTTPException(503, 'Authoritative call details unavailable') from None
+
 class Rates(BaseModel):
     model_config=ConfigDict(extra='forbid')
     start_month:date
@@ -80,6 +107,29 @@ async def dashboard(offset:Annotated[int,Query(ge=0,le=1000000)]=0,authorization
 async def workspace(business:UUID,authorization:Annotated[str|None,Header()]=None):
     uid=await actor(authorization)
     return result(await gmail.core().rpc('platform_workspace',{'p_actor':uid,'p_business':str(business)}))
+class ExpenseMatch(BaseModel):
+    model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
+    expense_reference:str=Field(min_length=1,max_length=150)
+    provider:str=Field(min_length=1,max_length=80)
+    line_reference:str=Field(min_length=1,max_length=150)
+    kind:Literal['ai','email','call','verification_email','sms','marketing_email','whatsapp','media_upload','media_download']
+    source_id:UUID
+    amount_paise:Annotated[int,Field(strict=True,gt=0,le=100000000000)]
+    reason:str=Field(min_length=5,max_length=300)
+
+@router.get('/admin/api/workspaces/{business}/commercial/expense-matches')
+async def expense_matches(business:UUID,offset:Annotated[int,Query(ge=0,le=1000000)]=0,authorization:Annotated[str|None,Header()]=None):
+    uid=await actor(authorization)
+    return result(await gmail.core().rpc('rc7_provider_expense_report',{'p_actor':uid,'p_business':str(business),'p_offset':offset}))
+
+@router.post('/admin/api/workspaces/{business}/commercial/expense-matches')
+async def match_expense(business:UUID,body:ExpenseMatch,authorization:Annotated[str|None,Header()]=None):
+    uid=await actor(authorization)
+    return result(await gmail.core().rpc('rc7_match_provider_expense',{
+        'p_actor':uid,'p_business':str(business),'p_reference':body.expense_reference,
+        'p_provider':body.provider,'p_line':body.line_reference,'p_kind':body.kind,
+        'p_source':str(body.source_id),'p_amount':body.amount_paise,'p_reason':body.reason}))
+
 @router.post('/admin/api/action')
 async def action(body:Action,authorization:Annotated[str|None,Header()]=None):
     uid=await actor(authorization)

@@ -1,9 +1,12 @@
 """Workspace marketing materials, consent and one-attempt scheduled delivery."""
+import base64
+import binascii
 import hashlib
 import hmac
 import json
 import os
 import re
+import time
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -14,9 +17,11 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, HttpUrl, TypeAdapter, model_validator
 
 if __package__:
-    from . import gmail
+    from . import email_engine, gmail
+    from .rc7.marketing_sales import classify_intent
 else:
-    import gmail
+    import email_engine, gmail
+    from rc7.marketing_sales import classify_intent
 
 router = APIRouter()
 ROOT = '/workspaces/{business}/marketing'
@@ -33,6 +38,8 @@ class Input(BaseModel):
 class Material(Input):
     title: str = Field(min_length=1, max_length=120)
     body: str = Field(min_length=1, max_length=1000)
+    objective: str | None = Field(default=None, min_length=1, max_length=240)
+    segment: str | None = Field(default=None, min_length=1, max_length=80)
     kind: Literal['text', 'image', 'video']
     media_url: HttpUrl | None = None
 
@@ -63,6 +70,19 @@ class Address(Input):
 class Contact(Address):
     evidence: str = Field(min_length=5, max_length=500)
     explicit_consent: Literal[True]
+    segment: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class DraftRequest(Input):
+    request_id: UUID
+    title: str = Field(min_length=1, max_length=120)
+    objective: str = Field(min_length=1, max_length=240)
+    segment: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class ReplyReview(Input):
+    action: Literal['qualify', 'dismiss', 'optout']
+    lead_id: UUID | None = None
 
 
 class Schedule(Input):
@@ -147,7 +167,63 @@ async def status(business: UUID, authorization: Auth=None):
     state['dispatch_enabled'] = dispatch_enabled()
     state['rc7_campaign_scheduling'] = rc7_scheduling_enabled()
     state['rc7_campaign_dispatch'] = rc7_dispatch_enabled()
+    try:
+        email_engine.ai_config()
+        state['rc7_draft_preview_enabled'] = os.getenv('ENABLE_USAGE_GUARD', '').lower() == 'true'
+    except HTTPException:
+        state['rc7_draft_preview_enabled'] = False
+    state['rc7_reply_review_enabled'] = bool(reply_domain(cfg) and cfg.get('resend_webhook_secret') and cfg.get('resend_key'))
     return gmail.no_cache(state)
+
+
+def reply_domain(cfg):
+    value = cfg.get('resend_reply_domain')
+    if isinstance(value, str) and len(value) <= 253 and re.fullmatch(
+            r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', value):
+        return value
+    return None
+
+
+def owner_result(data, allowed):
+    code = data.get('result') if isinstance(data, dict) else None
+    if code == 'forbidden':
+        raise HTTPException(403, 'Business owner access required')
+    if code == 'missing':
+        raise HTTPException(404, 'Record unavailable')
+    if code in ('conflict', 'ambiguous', 'blocked'):
+        raise HTTPException(409, {'conflict':'The request conflicts with an existing record.',
+                                  'ambiguous':'Several customer records match this reply. Choose the correct record.',
+                                  'blocked':'This customer requires review.'}[code])
+    if code not in allowed:
+        raise HTTPException(503, 'Marketing action unavailable')
+    return data
+
+
+@router.post(ROOT+'/draft-preview')
+async def draft_preview(business: UUID, body: DraftRequest, authorization: Auth=None):
+    core = gmail.core()
+    user = await core.user_id(authorization)
+    if os.getenv('ENABLE_USAGE_GUARD', '').lower() != 'true':
+        raise HTTPException(503, 'Spending protection is required for an assisted draft')
+    params = {'p_business': str(business), 'p_user': user, 'p_request': str(body.request_id)}
+    started = owner_result(await core.rpc('rc7_marketing_draft_begin', {
+        **params, 'p_objective': body.objective, 'p_title': body.title, 'p_segment': body.segment,
+    }), ('generate', 'ready', 'pending', 'review_required'))
+    if started['result'] != 'generate':
+        return gmail.no_cache(started)
+    # Existing evidence selection reserves metered AI usage and verifies literal
+    # quotations. No customer data, audience records or message history are needed.
+    attempt = (str(business), started['attempt'])
+    context = {'knowledge': started['knowledge'], 'messages': [], '_usage_guard': attempt, '_billing': attempt,
+               'lead': {'subject': body.title, 'enquiry': body.objective}}
+    try:
+        selection = await email_engine.select_evidence(context)
+    except HTTPException:
+        await core.rpc('rc7_marketing_draft_complete', {**params, 'p_evidence': []})
+        raise
+    evidence = selection['evidence'] if selection['status'] == 'review' else []
+    result = await core.rpc('rc7_marketing_draft_complete', {**params, 'p_evidence': evidence})
+    return gmail.no_cache(owner_result(result, ('ready', 'review_required')))
 
 
 @router.post(ROOT+'/materials')
@@ -157,7 +233,7 @@ async def add_material(business: UUID, body: Material, authorization: Auth=None)
 
 @router.post(ROOT+'/contacts')
 async def add_contact(business: UUID, body: Contact, authorization: Auth=None):
-    return await manage(business, authorization, 'contact', body.model_dump())
+    return await manage(business, authorization, 'contact', body.model_dump(exclude_unset=True))
 
 
 @router.post(ROOT+'/withdraw')
@@ -221,6 +297,150 @@ async def optout(token: UUID):
     return 'Your unsubscribe request has been recorded.'
 
 
+@router.post('/marketing/unsubscribe/one-click/{token}', response_class=PlainTextResponse)
+async def one_click_optout(token: UUID):
+    return await optout(token)
+
+
+async def verified_resend_body(request, secret):
+    if not isinstance(secret, str) or not secret.startswith('whsec_'):
+        raise HTTPException(503, 'Delivery notifications unavailable')
+    try:
+        key = base64.b64decode(secret[6:], validate=True)
+    except (ValueError, binascii.Error):
+        raise HTTPException(503, 'Delivery notifications unavailable') from None
+    if len(key) < 16:
+        raise HTTPException(503, 'Delivery notifications unavailable')
+    message_id = request.headers.get('svix-id', '')
+    timestamp = request.headers.get('svix-timestamp', '')
+    signatures = request.headers.get('svix-signature', '')
+    if (not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', message_id)
+            or not re.fullmatch(r'[0-9]{1,12}', timestamp)
+            or abs(time.time() - int(timestamp)) > 300 or len(signatures) > 1024):
+        raise HTTPException(403, 'Invalid delivery notification')
+    body = bytearray()
+    signed_prefix = f'{message_id}.{timestamp}.'.encode('ascii')
+    mac = hmac.new(key, signed_prefix, hashlib.sha256)
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 131072:
+            raise HTTPException(413, 'Delivery notification too large')
+        mac.update(chunk)
+        body.extend(chunk)
+    expected = b'v1,' + base64.b64encode(mac.digest())
+    if not any(hmac.compare_digest(expected, item.encode()) for item in signatures.split()):
+        raise HTTPException(403, 'Invalid delivery notification')
+    return message_id, body
+
+
+@router.post('/marketing/resend/{business}/webhook')
+async def resend_webhook(business: UUID, request: Request):
+    cfg = settings().get(str(business), {})
+    event, body = await verified_resend_body(request, cfg.get('resend_webhook_secret'))
+    try:
+        payload = json.loads(body)
+        if payload['type'] == 'email.received':
+            await campaign_reply(str(business), cfg, payload['data'])
+            return {'ok': True}
+        if payload['type'] not in ('email.delivered', 'email.bounced', 'email.complained', 'email.suppressed'):
+            return {'ok': True}
+        data = payload['data']
+        job = (data.get('tags') or {}).get('sagi_job')
+        if job is None:  # Other messages on this Resend account.
+            return {'ok': True}
+        destinations = data['to']
+        if not isinstance(destinations, list) or len(destinations) != 1:
+            raise ValueError()
+        params = {'p_business': str(business), 'p_job': str(UUID(job)), 'p_provider': str(UUID(data['email_id'])),
+                  'p_event': event, 'p_kind': payload['type'].split('.')[1],
+                  'p_address': str(EMAIL.validate_python(destinations[0])).lower()}
+    except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+        raise HTTPException(422, 'Invalid delivery notification') from None
+    result = await gmail.core().rpc('rc7_marketing_receipt', params)
+    if result.get('result') == 'conflict':
+        raise HTTPException(409, 'Delivery receipt conflicts with existing evidence')
+    if result.get('result') not in ('recorded', 'replayed', 'ignored'):
+        raise HTTPException(503, 'Delivery receipt unavailable')
+    return {'ok': True}
+
+
+async def campaign_reply(business, cfg, data):
+    domain = reply_domain(cfg)
+    destinations = data.get('to')
+    if not domain or not isinstance(destinations, list) or len(destinations) != 1:
+        return
+    match = re.fullmatch(r'reply-([0-9a-f-]{36})@' + re.escape(domain), destinations[0].lower())
+    if not match:
+        return
+    job = str(UUID(match.group(1)))
+    inbound = str(UUID(data['email_id']))
+    sender = str(EMAIL.validate_python(data['from'])).lower()
+    params = {'p_business': business, 'p_job': job, 'p_inbound': inbound, 'p_sender': sender}
+    rpc = gmail.core().rpc
+    candidate = await rpc('rc7_marketing_reply_candidate', params)
+    if candidate in ('replayed', 'ignored'):
+        return
+    if candidate != 'eligible' or not cfg.get('resend_key'):
+        raise HTTPException(503, 'Reply lookup unavailable')
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+            async with client.stream('GET', f'https://api.resend.com/emails/receiving/{inbound}',
+                    params={'html_format':'cid'}, headers={'Authorization':'Bearer '+cfg['resend_key']}) as response:
+                response.raise_for_status()
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(content) + len(chunk) > 2_000_000:
+                        raise HTTPException(413, 'Received email exceeds processing limit')
+                    content.extend(chunk)
+                message = json.loads(content)
+    except (httpx.HTTPError, ValueError, RecursionError):
+        raise HTTPException(503, 'Received email unavailable') from None
+    if (message.get('id') != inbound or message.get('from', '').lower() != sender
+            or message.get('to') != destinations or (message.get('authentication') or {}).get('dmarc') != 'pass'):
+        return
+    # Only plain text is retained. Ignore HTML, attachment URLs and mail headers.
+    subject = ' '.join((message.get('subject') or '').split())[:200] or 'Campaign reply'
+    body = (message.get('text') or '').replace('\x00','').strip()[:4000]
+    received = datetime.fromisoformat(message['created_at'].replace('Z','+00:00'))
+    if received.tzinfo is None:
+        raise ValueError('Missing time zone')
+    result = await rpc('rc7_marketing_reply', {**params, 'p_subject':subject,'p_body':body,
+                    'p_received':received.isoformat(),'p_intent':classify_intent(body)})
+    if result.get('result') not in ('recorded','replayed','ignored'):
+        raise HTTPException(503, 'Reply could not be recorded')
+
+
+@router.get(ROOT+'/replies')
+async def marketing_replies(business: UUID, authorization: Auth=None):
+    core = gmail.core()
+    user = await core.user_id(authorization)
+    result = await core.rpc('rc7_marketing_replies_for_owner', {'p_business':str(business),'p_user':user})
+    return gmail.no_cache(owner_result(result, ('ok',)))
+
+
+@router.post(ROOT+'/replies/{reply}/review')
+async def review_marketing_reply(business: UUID, reply: UUID, body: ReplyReview, authorization: Auth=None):
+    core = gmail.core()
+    user = await core.user_id(authorization)
+    result = await core.rpc('rc7_marketing_review_reply', {'p_business':str(business),'p_user':user,
+        'p_inbound':str(reply),'p_action':body.action,'p_lead':str(body.lead_id) if body.lead_id else None})
+    return gmail.no_cache(owner_result(result, ('ok',)))
+
+
+@router.get(ROOT+'/campaigns/{campaign}/performance')
+async def campaign_performance(business: UUID, campaign: UUID, authorization: Auth=None):
+    core = gmail.core()
+    user = await core.user_id(authorization)
+    result = await core.rpc('rc7_campaign_performance',
+                            {'p_business': str(business), 'p_campaign': str(campaign), 'p_user': user})
+    if result.get('result') == 'forbidden':
+        raise HTTPException(403, 'Business owner access required')
+    if result.get('result') == 'missing':
+        raise HTTPException(404, 'Campaign unavailable')
+    if result.get('result') != 'ok':
+        raise HTTPException(503, 'Campaign performance unavailable')
+    return gmail.no_cache(result)
+
+
 @router.get('/marketing/whatsapp/webhook', response_class=PlainTextResponse)
 async def verify_webhook(request: Request):
     query = request.query_params
@@ -279,9 +499,12 @@ async def submit(job, cfg):
             if job['media_url']:
                 pieces.append(job['media_url'])
             pieces.append('Unsubscribe: ' + unsubscribe)
+            domain = reply_domain(cfg)
+            reply_to = {'reply_to': f'reply-{job["id"]}@{domain}'} if domain and cfg.get('resend_webhook_secret') else {}
             response = await client.post('https://api.resend.com/emails',
                 headers={'Authorization':'Bearer '+cfg['resend_key'],'Idempotency-Key':'sagi-marketing/'+job['id']},
-                json={'from':cfg['sender'],'to':[job['address']],'subject':job['title'],'text':'\n\n'.join(pieces),
+                json={**reply_to,'from':cfg['sender'],'to':[job['address']],'subject':job['title'],'text':'\n\n'.join(pieces),
+                      'tags':[{'name':'sagi_job','value':job['id']}],
                       'headers':{'List-Unsubscribe':'<'+unsubscribe+'>','List-Unsubscribe-Post':'List-Unsubscribe=One-Click'}})
             response.raise_for_status()
             receipt = response.json()['id']
@@ -312,20 +535,23 @@ async def cycle():
     rpc = gmail.core().rpc
     if rc7_dispatch_enabled():
         paths['_rc7_approved'] = True
+        paths['_rc7_checked'] = True
     job = await rpc('marketing_claim', {'p_routes':paths})
     if job['result'] != 'send':
         return job['result']
     receipt = None
-    if job.get('rc7_approved') is True and not rc7_dispatch_enabled():
-        # Never submit an RC7 job after rollout is paused. The reservation is
-        # conservatively retained and this job is not silently retried.
-        await rpc('marketing_finish', {'p_id':job['id'],'p_state':'rejected','p_provider':None})
-        return 'processed'
+    if job.get('rc7_approved') is True:
+        latest = routes(settings()) if rc7_dispatch_enabled() else {}
+        if latest:
+            latest.update(_rc7_approved=True,_rc7_checked=True)
+        decision = await rpc('rc7_marketing_submit_once', {'p_business':job['business'],'p_job':job['id'],'p_routes':latest})
+        if decision.get('result') != 'authorized':
+            return 'processed'
     try:
         receipt = await submit(job, accounts[job['business']])
         state = 'accepted'
     except httpx.HTTPStatusError as error:
-        state = 'rejected' if 400 <= error.response.status_code < 500 and error.response.status_code != 408 else 'uncertain'
+        state = 'rejected' if 400 <= error.response.status_code < 500 and error.response.status_code not in (408,409) else 'uncertain'
     except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError):
         state = 'uncertain'
     await rpc('marketing_finish', {'p_id':job['id'],'p_state':state,'p_provider':receipt})

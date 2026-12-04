@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verify your phone · SAGI</title>
+<style nonce="NONCE_PLACEHOLDER">
+body{font:1rem/1.55 system-ui,sans-serif;color:#162c32;background:#f4f7f6;margin:0}
+main{max-width:31rem;margin:5vh auto;padding:2rem;background:white}
+h1{font-size:1.65rem} label{display:block;margin:1rem 0 .3rem} input[type=tel],input[inputmode=numeric]{padding:.7rem;font:inherit;width:100%;box-sizing:border-box}
+button{background:#155752;color:white;border:0;border-radius:.3rem;font:inherit;padding:.7rem 1rem;margin:1rem 0} button:disabled{opacity:.6}
+</style></head>
+<body><main><strong>SAGI</strong><h1>Verify your phone</h1>
+<p id="business">Checking invitation…</p>
+<form id="request" hidden><label for="phone">Your Indian mobile number</label>
+<input id="phone" type="tel" autocomplete="tel" required maxlength="32">
+<label><input id="consent" type="checkbox" required> I agree to receive an automated phone call from this business about my enquiry and an SMS to verify my number.</label>
+<label><input id="retry" type="checkbox"> If my line is busy or I miss the call, try once more on a later day.</label>
+<button type="submit">Request verification code</button></form>
+<form id="confirm" hidden><label for="code">8-digit SMS code</label>
+<input id="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" required>
+<button type="submit">Confirm my number</button></form><p id="status" role="status" aria-live="polite"></p>
+<noscript>Enable JavaScript to verify this invitation.</noscript></main>
+<script nonce="NONCE_PLACEHOLDER">
+const token=location.hash.slice(1);
+history.replaceState(null,'',location.pathname);
+const byId=id=>document.getElementById(id);
+async function post(action, values) {
+  const response=await fetch('/public/phone-opt-in/'+action,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({token,...values}),credentials:'omit',cache:'no-store'});
+  if(!response.ok) throw Error((await response.json()).detail || 'Verification unavailable.');
+  return response.json();
+}
+(async()=>{
+  try {
+    const invitation=await post('info',{});
+    byId('business').textContent='This invitation is from '+invitation.business_name+'.';
+    byId('request').hidden=false;
+    byId('confirm').hidden=false;
+  } catch(e){ byId('business').textContent=e.message; }
+})();
+for(const [id,action] of [['request','start'],['confirm','confirm']]){
+  byId(id).addEventListener('submit',async event=>{
+    event.preventDefault();
+    const button=event.target.querySelector('button');button.disabled=true;
+    try {
+      await post(action,action==='start'?{phone:byId('phone').value,consent:byId('consent').checked,retry:byId('retry').checked}:{code:byId('code').value});
+      if(action==='start'){byId('request').hidden=true;byId('status').textContent='Enter the SMS code if it arrives within 10 minutes.';byId('code').focus()}
+      else{byId('confirm').hidden=true;byId('request').hidden=true;byId('status').textContent='Your phone number and consent have been verified.'}
+    } catch(e){byId('status').textContent=e.message} finally{button.disabled=false}
+  });
+}
+</script></body></html>

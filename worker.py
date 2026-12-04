@@ -5,6 +5,7 @@ not fencing of in-flight external API requests.
 """
 import asyncio
 import logging
+import os
 import random
 import signal
 import time
@@ -17,6 +18,7 @@ if __package__:
     from .notifications import cycle as notification_cycle
     from .marketing import cycle as marketing_cycle
     from .billing import cycle as billing_cycle
+    from .rc7 import independent_calls
 else:
     from automation import cycle
     import gmail, email_recovery
@@ -24,6 +26,7 @@ else:
     from notifications import cycle as notification_cycle
     from marketing import cycle as marketing_cycle
     from billing import cycle as billing_cycle
+    from rc7 import independent_calls
 
 log = logging.getLogger('receptionist.worker')
 LEASE_SECONDS = 90
@@ -99,6 +102,8 @@ class Supervisor:
     async def purge_inbound(self):
         await gmail.core().rpc('number_purge', {})
         await gmail.core().rpc('media_purge', {})
+        if os.getenv('ENABLE_RC7_PHONE_PROOF','').lower()=='true':
+            await gmail.core().rpc('rc7_purge_phone_challenges', {})
 
     async def notify(self):
         email=self.states.get('email',LoopState()).healthy()
@@ -113,6 +118,8 @@ class Supervisor:
               ('notifications',self.notify,30,(),2),('billing',billing_cycle,60,(),2),
               ('recovery',self.recover,60,(),2),('email_monitor',email_recovery.cycle,30,('checked',),5)]
         jobs.append(('marketing',marketing_cycle,15,('processed',),2))
+        if independent_calls.telephony.independent_enabled():
+            jobs.append(('voice_independent', independent_calls.cycle, 5, ('dialing',), 1))
         jobs.append(('inbound_retention', self.purge_inbound, 3600, (), 2))
         jobs += [(f'voice_{i}',voice_cycle,5,('dialing',),1) for i in range(count)]
         self.states={name:LoopState() for name,*_ in jobs}

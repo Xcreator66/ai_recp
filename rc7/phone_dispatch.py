@@ -1,4 +1,4 @@
-"""Provider-neutral, fail-closed dispatch coordinator. No live adapter included.
+"""Provider-neutral, fail-closed dispatch coordinator.
 
 The trusted persistence adapter MUST atomically exclude legacy/RC7 work, recheck
 consent and all live gates, reserve cost, and persist unresolved state BEFORE
@@ -25,6 +25,7 @@ class Permit:
     destination: str
     max_seconds: int
     reservation: UUID
+    caller: str | None = None
 
 @dataclass(frozen=True)
 class Outcome:
@@ -66,6 +67,16 @@ async def dispatch(request: Request, preflight: object, gate: Gate, provider: Pr
         return Outcome('blocked', 'invalid_request')
     if interpret_preflight(preflight).state != 'review':
         return Outcome('blocked', 'preflight_denied')
+    return await dispatch_candidate(request, gate, provider, enabled=enabled)
+
+
+async def dispatch_candidate(request: Request, gate: Gate, provider: Provider,
+                             *, enabled: bool = False) -> Outcome:
+    """Process a durable queue candidate. Only the atomic database gate can authorize I/O."""
+    if enabled is not True:
+        return Outcome('disabled', 'feature_gate')
+    if not isinstance(request, Request) or any(not isinstance(x, UUID) or x.int == 0 for x in (request.business, request.lead, request.actor, request.cycle)):
+        return Outcome('blocked', 'invalid_request')
     try:
         permit = await gate.begin(request)
     except Exception:

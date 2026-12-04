@@ -6,7 +6,7 @@ from uuid import UUID
 from dataclasses import asdict
 from datetime import datetime
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 if __package__:
     from . import gmail, marketing
     from .rc7.phone_first import interpret_preflight
@@ -91,6 +91,25 @@ async def initialize(business: UUID,lead: UUID, authorization: Auth=None):
     return gmail.no_cache({**result,'dispatch_enabled':False})
 
 
+class IdentityReview(Input):
+    candidate_id: UUID
+    review_key: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+@router.get('/leads/{lead}/identity-review')
+async def get_identity_review(business: UUID, lead: UUID, authorization: Auth=None):
+    result = await call(business, authorization, 'rc7_identity_review', ('ok',),
+        p_lead=str(lead), p_candidate=None, p_review_key=None)
+    return gmail.no_cache({**result, 'dispatch_enabled': False, 'review_is_not_call_authorization': True})
+
+
+@router.post('/leads/{lead}/identity-review')
+async def post_identity_review(business: UUID, lead: UUID, body: IdentityReview, authorization: Auth=None):
+    result = await call(business, authorization, 'rc7_identity_review', ('linked', 'review_changed'),
+        p_lead=str(lead), p_candidate=str(body.candidate_id), p_review_key=body.review_key)
+    return gmail.no_cache({**result, 'dispatch_enabled': False, 'review_is_not_call_authorization': True})
+
+
 class CampaignReview(Input):
     asset_id: UUID
     channel: MarketingChannel
@@ -135,24 +154,12 @@ async def approve_campaign(business: UUID,body: CampaignApproval,authorization: 
     return await campaign(business,body,authorization,body.approval)
 
 
-class PhoneOnlyIntake(Input):
+class OwnerIntake(Input):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     request_id: UUID
     name: str = Field(min_length=1, max_length=120)
-    phone: str = Field(min_length=1, max_length=32)
     subject: str = Field(min_length=1, max_length=200)
     enquiry: str = Field(min_length=1, max_length=8000)
-
-    @field_validator('phone')
-    @classmethod
-    def normalize_phone(cls, value):
-        n = re.sub(r'[ ()-]', '', value)
-        if re.fullmatch(r'[6-9][0-9]{9}', n): n = '+91' + n
-        elif re.fullmatch(r'91[6-9][0-9]{9}', n): n = '+' + n
-        elif re.fullmatch(r'0[6-9][0-9]{9}', n): n = '+91' + n[1:]
-        if not re.fullmatch(r'\+91[6-9][0-9]{9}', n):
-            raise ValueError('Enter a supported Indian mobile number')
-        return n
 
     @field_validator('name','subject','enquiry')
     @classmethod
@@ -167,8 +174,101 @@ class PhoneOnlyIntake(Input):
         return self
 
 
+class PhoneOnlyIntake(OwnerIntake):
+    phone: str = Field(min_length=1, max_length=32)
+
+    @field_validator('phone')
+    @classmethod
+    def normalize_phone(cls, value):
+        n = re.sub(r'[ ()-]', '', value)
+        if re.fullmatch(r'[6-9][0-9]{9}', n): n = '+91' + n
+        elif re.fullmatch(r'91[6-9][0-9]{9}', n): n = '+' + n
+        elif re.fullmatch(r'0[6-9][0-9]{9}', n): n = '+91' + n[1:]
+        if not re.fullmatch(r'\+91[6-9][0-9]{9}', n):
+            raise ValueError('Enter a supported Indian mobile number')
+        return n
+
+
+class EmailOnlyIntake(OwnerIntake):
+    email: EmailStr = Field(max_length=254)
+
+
+def email_only_intake_enabled():
+    return enabled() and os.getenv('ENABLE_RC7_EMAIL_ONLY_INTAKE', '').lower() == 'true'
+
+
+@router.post('/leads/email-only')
+async def email_only_intake(business: UUID, body: EmailOnlyIntake, authorization: Auth=None):
+    if not email_only_intake_enabled():
+        raise HTTPException(404, 'Email customer intake is unavailable')
+    result = await call(business, authorization, 'rc7_email_only_intake', ('accepted','duplicate','conflict'),
+                        p_request=str(body.request_id), p_name=body.name, p_email=body.email.lower(),
+                        p_subject=body.subject, p_enquiry=body.enquiry)
+    if result['result'] == 'conflict':
+        raise HTTPException(409, 'Request ID already used for different details')
+    try:
+        lead = UUID(str(result['lead_id']))
+        if not lead.int:
+            raise ValueError()
+    except (KeyError, ValueError):
+        raise HTTPException(503, 'Customer receipt unavailable')
+    return gmail.no_cache(dict(result=result['result'], lead_id=str(lead), state='held', external_actions=False))
+
+
 def phone_only_intake_enabled():
     return enabled() and os.getenv('ENABLE_RC7_PHONE_ONLY_INTAKE','').lower() == 'true'
+
+
+def phone_planning_enabled():
+    return enabled() and os.getenv('ENABLE_RC7_PHONE_PLANNING', '').lower() == 'true'
+
+
+class PhoneAutomation(Input):
+    enabled: bool = Field(strict=True)
+
+
+class PhonePlan(Input):
+    action: Literal['schedule', 'cancel']
+
+
+async def phone_settings(business, authorization, value):
+    if not phone_planning_enabled():
+        raise HTTPException(404, 'Phone planning is unavailable')
+    result = await call(business, authorization, 'rc7_phone_settings', ('ok', 'blocked'), p_enabled=value)
+    if result['result'] == 'blocked':
+        raise HTTPException(409, 'Review the business knowledge, approved phone line and automation settings')
+    if type(result.get('enabled')) is not bool:
+        raise HTTPException(503, 'Phone settings unavailable')
+    return gmail.no_cache({'result': 'ok', 'enabled': result['enabled']})
+
+
+@router.get('/phone-automation')
+async def get_phone_settings(business: UUID, authorization: Auth=None):
+    return await phone_settings(business, authorization, None)
+
+
+@router.put('/phone-automation')
+async def save_phone_settings(business: UUID, body: PhoneAutomation, authorization: Auth=None):
+    return await phone_settings(business, authorization, body.enabled)
+
+
+@router.post('/leads/{lead}/phone-plan')
+async def set_phone_plan(business: UUID, lead: UUID, body: PhonePlan, authorization: Auth=None):
+    if not phone_planning_enabled():
+        raise HTTPException(404, 'Phone planning is unavailable')
+    result = await call(business, authorization, 'rc7_phone_plan',
+                        ('scheduled', 'already_scheduled', 'cancelled', 'blocked'),
+                        p_lead=str(lead), p_action=body.action)
+    return gmail.no_cache({'result': result['result'], 'lead_id': str(lead)})
+
+
+@router.get('/leads/{lead}/phone-plan')
+async def get_phone_plan(business: UUID, lead: UUID, authorization: Auth=None):
+    if not phone_planning_enabled():
+        raise HTTPException(404, 'Phone planning is unavailable')
+    result = await call(business, authorization, 'rc7_phone_plan', ('ok',),
+                        p_lead=str(lead), p_action='status')
+    return gmail.no_cache(result)
 
 
 @router.post('/leads/phone-only')
@@ -221,6 +321,8 @@ def _usage_period(summary, period):
 async def usage(business: UUID, authorization: Auth=None):
     """Read-only, no provider calls. Exposure is not the provider bill or an invoice."""
     result = await call(business, authorization, 'commercial_summary', ('ok',))
+    if result.get('monthly_unpriced_count'):
+        raise HTTPException(503, 'A current reservation has an unknown amount. Spending totals are under review.')
     day, month = _usage_period(result,'daily'), _usage_period(result,'monthly')
     if any(day[k] > month[k] for k in ('effective_paise','pending_paise','finalized_paise','owner_limit_paise')):
         raise HTTPException(503, 'Inconsistent spending periods')
@@ -236,4 +338,6 @@ async def usage(business: UUID, authorization: Auth=None):
         'period_timezone':'Asia/Kolkata','retrieved_at':datetime.now().astimezone().isoformat(),
         'basis':'reservation_period_customer_exposure',
         'remaining_is_owner_limit_only':True,'provider_costs_reconciled':False,
-        'historical_unresolved_exposure_included':False,'is_invoice':False})
+        'historical_unresolved_exposure_included':False,
+        **{key:result[key] for key in ('prior_month_pending_count','prior_month_pending_known_paise','prior_month_unpriced_count') if key in result},
+        'is_invoice':False})

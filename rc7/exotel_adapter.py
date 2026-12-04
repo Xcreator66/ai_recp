@@ -1,9 +1,4 @@
-"""RC7 provider boundary. No registered route or worker invokes this adapter.
-
-A future DB gate must return a durable, single-use Permit and a trusted caller
-number from the same atomic claim. Legacy callback compatibility is not yet
-implemented for phone-only claims. Never enable an RC7 worker until verified.
-"""
+"""Exotel submission for a database-authorized independent call on its approved business line."""
 import os
 import re
 from uuid import UUID
@@ -20,7 +15,7 @@ class ExotelAdapter:
         self.caller = approved_caller
 
     async def submit(self, permit: Permit) -> str:
-        # Internal adapter-only switch. No public API or worker reaches it.
+        # Only a configured worker with an authorized permit should reach the adapter.
         if os.getenv('ENABLE_RC7_EXOTEL_ADAPTER','').lower() != 'true' or os.getenv('ENABLE_USAGE_GUARD','').lower() != 'true':
             raise RuntimeError('RC7 provider adapter disabled')
         if not isinstance(permit,Permit) or not isinstance(permit.request,Request):

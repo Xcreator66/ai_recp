@@ -5,12 +5,12 @@ from typing import Annotated
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse
 if __package__:
-    from . import gmail, admin
+    from . import gmail, admin, telephony
 else:
-    import gmail, admin
+    import gmail, admin, telephony
 router = APIRouter()
 HEADERS = {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}
-REQUIRED_LOOPS = {'email', 'receipts', 'notifications', 'billing', 'recovery', 'email_monitor', 'voice_0'}
+REQUIRED_LOOPS = {'email', 'receipts', 'notifications', 'billing', 'recovery', 'email_monitor', 'voice_0', 'marketing', 'inbound_retention'}
 
 def assess(snapshot):
     """Conservative classification: missing/malformed evidence is not healthy."""
@@ -24,7 +24,10 @@ def assess(snapshot):
     if not isinstance(raw, dict):
         return 'degraded', {}
     loops = {}
-    for name in sorted(REQUIRED_LOOPS | {f'voice_{i}' for i in range(1,8) if f'voice_{i}' in raw}):
+    expected = REQUIRED_LOOPS | {f'voice_{i}' for i in range(1,8) if f'voice_{i}' in raw}
+    if 'voice_independent' in raw or telephony.independent_enabled():
+        expected.add('voice_independent')
+    for name in sorted(expected):
         state = raw.get(name)
         if not isinstance(state, dict):
             loops[name] = 'unknown'; continue
@@ -36,7 +39,9 @@ def assess(snapshot):
             loops[name] = 'unknown'
         elif failures or status == 'error':
             loops[name] = 'error'
-        elif (type(running) is int and running + age >= 300) or (type(completed) is int and completed + age >= 300):
+        elif (type(running) is int and running + age >= 300) or (
+            type(completed) is int and completed + age >= (3900 if name == 'inbound_retention' else 300)
+        ):
             loops[name] = 'stalled'
         elif status in ('ok','disabled','deferred') and type(completed) is int and completed >= 0:
             loops[name] = status
