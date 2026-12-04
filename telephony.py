@@ -41,16 +41,17 @@ def provider_url(c):
     host=c.get('host','api.in.exotel.com')
     if host not in EXOTEL_HOSTS:raise ValueError('Invalid Exotel voice host')
     return f"https://{host}/v1/Accounts/{c['account']}/Calls"
-def request_fields(c,call):
+def request_fields(c,call,*,max_seconds=180):
+    if type(max_seconds) is not int or not 1<=max_seconds<=180:raise ValueError('Invalid call duration')
     media=c['url'].replace('https://','wss://',1)+f"/voice/media/{c['b']}/{call}?sample-rate=16000&sig={signature(c,call,'media')}"
     callback=c['url']+f"/voice/status/{c['b']}/{call}?sig={signature(c,call,'status')}"
     if len(media)>600:raise ValueError('Media URL too long')
-    return {'From':c['phone'],'CallerId':c['caller'],'StreamUrl':media,'StreamType':'bidirectional','Record':'false','TimeLimit':'180','CustomField':call,'StatusCallback':callback,'StatusCallbackEvents[]':'terminal'}
+    return {'From':c['phone'],'CallerId':c['caller'],'StreamUrl':media,'StreamType':'bidirectional','Record':'false','TimeLimit':str(max_seconds),'CustomField':call,'StatusCallback':callback,'StatusCallbackEvents[]':'terminal'}
 
-async def dial(c,call):
+async def dial(c,call,*,max_seconds=180):
     # One POST only. Any timeout or malformed receipt is ambiguous, never retried.
     async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
-        r=await client.post(provider_url(c)+'/connect',auth=(c['key'],c['token']),files={k:(None,v) for k,v in request_fields(c,call).items()});r.raise_for_status();sid=r.json()['Call']['Sid']
+        r=await client.post(provider_url(c)+'/connect',auth=(c['key'],c['token']),files={k:(None,v) for k,v in request_fields(c,call,max_seconds=max_seconds).items()});r.raise_for_status();sid=r.json()['Call']['Sid']
     if not isinstance(sid,str) or not SAFE_ID.fullmatch(sid):raise ValueError('Invalid receipt')
     return sid
 

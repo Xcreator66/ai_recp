@@ -185,3 +185,55 @@ async def phone_only_intake(business: UUID, body: PhoneOnlyIntake, authorization
     except (KeyError,ValueError,TypeError): raise HTTPException(503,'Phone-only intake receipt unavailable')
     return gmail.no_cache({'result':result['result'],'lead_id':str(lead_id),'state':'held',
         'email':None,'dispatch_enabled':False,'external_actions':False})
+
+
+@router.post('/leads/{lead}/verified-review-release')
+async def verified_review_release(business: UUID, lead: UUID, authorization: Auth=None):
+    """Owner may request review of existing server-held proof, never supply proof.
+
+    Migration 41 checks the proof, tenant, consent and suppression atomically.
+    This endpoint does not release the legacy automation pause or initiate a call.
+    """
+    if not phone_only_intake_enabled():
+        raise HTTPException(404, 'Phone-only review is not enabled')
+    result = await call(business, authorization, 'rc7_phone_only_verified_release',
+        ('verified_reviewed','already_reviewed','verification_required','blocked'), p_lead=str(lead))
+    state = result['result']
+    if state in ('verified_reviewed','already_reviewed') and result.get('dispatch_enabled') is not False:
+        raise HTTPException(503, 'Review receipt unavailable')
+    return gmail.no_cache({'result':state,'lead_id':str(lead),'dispatch_enabled':False,
+        'external_actions':False,'legacy_automation_paused':True,
+        'review_is_not_call_authorization':True})
+
+
+def _usage_period(summary, period):
+    fields = {key: summary.get(f'{period}_{column}_paise') for key,column in (
+        ('effective','reserved'), ('finalized','finalized'), ('pending','pending'), ('owner_limit','limit'))}
+    if any(type(v) is not int or v < 0 for v in fields.values()):
+        raise HTTPException(503, 'Verified spending breakdown unavailable; migration 41 required')
+    if fields['effective'] != fields['pending'] + fields['finalized']:
+        raise HTTPException(503, 'Inconsistent spending breakdown; refresh or contact support')
+    return {**{k+'_paise':v for k,v in fields.items()},
+            'owner_limit_remaining_paise':max(0,fields['owner_limit']-fields['effective'])}
+
+
+@router.get('/usage')
+async def usage(business: UUID, authorization: Auth=None):
+    """Read-only, no provider calls. Exposure is not the provider bill or an invoice."""
+    result = await call(business, authorization, 'commercial_summary', ('ok',))
+    day, month = _usage_period(result,'daily'), _usage_period(result,'monthly')
+    if any(day[k] > month[k] for k in ('effective_paise','pending_paise','finalized_paise','owner_limit_paise')):
+        raise HTTPException(503, 'Inconsistent spending periods')
+    items = result.get('usage')
+    if not isinstance(items,list) or any(not isinstance(item,dict) for item in items):
+        raise HTTPException(503, 'Usage breakdown unavailable')
+    # These are existing commercial_usage aggregates by billing kind, excluding
+    # invoice/rental charges. Do not synthesize totals from incomplete records.
+    return gmail.no_cache({'result':'ok', 'subscription':result.get('status'),
+        'daily':day, 'monthly':month, 'monthly_usage':items,
+        'customer_rates':result.get('rates'), 'message_rates':result.get('message_rates'),
+        'platform_paise':result.get('platform_paise'), 'budget_alert':result.get('budget_alert'),
+        'period_timezone':'Asia/Kolkata','retrieved_at':datetime.now().astimezone().isoformat(),
+        'basis':'reservation_period_customer_exposure',
+        'remaining_is_owner_limit_only':True,'provider_costs_reconciled':False,
+        'historical_unresolved_exposure_included':False,'is_invoice':False})
