@@ -149,6 +149,12 @@ ENV_REGISTRY = [
     _entry("ENABLE_RC7_REVIEW", "runtime", "RC7", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="RC7 workspace review & lifecycle APIs", validation="Flag check in rc7_api.enabled()", restart=False, external_approval="None", action="Set 'true' for RC7 deployments"),
     _entry("ENABLE_RC7_EMAIL_ONLY_INTAKE", "runtime", "RC7", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Email-only lead intake endpoint", validation="Flag check in rc7_api", restart=False, external_approval="None", action="Enable email-only customer intake"),
     _entry("ENABLE_RC7_PHONE_ONLY_INTAKE", "runtime", "RC7", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Phone-only lead intake + consent proof", validation="Flag check in rc7_api", restart=False, external_approval="None", action="Enable phone-only intake"),
+    _entry("ENABLE_SCHEDULED_EXECUTION", "runtime", "Scheduler", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Supabase Cron bounded execution endpoint (/internal/cron/tick)", validation="Flag check in cron_worker.scheduled_enabled()", restart=False, external_approval="Supabase pg_cron + pg_net enabled", action="Set 'true' when switching from continuous worker to Supabase Cron"),
+    _entry("SAGI_CRON_SECRET", "secret", "Scheduler", secret=True, required=False, fmt=">=43 chars URL-safe base64", where="Render env + Supabase Vault", feature="Authenticate /internal/cron/tick requests", validation="Constant-time HMAC compare against Vault sagi_cron_secret", restart=False, external_approval="None", action="Generate independent >=43 char secret and store in Render + Vault"),
+    _entry("RENDER_FREE_TIER", "runtime", "Hosting", secret=False, required=False, fmt="'true' | 'false' (default 'true')", where="Render env", feature="Report Render Free outbound port 25/465/587 block, 750h/mo, and ephemeral disk limits", validation="Boolean tier declaration", restart=False, external_approval="Render paid plan required for SMTP 465/587 & persistent disk", action="Keep 'true' on Render Free; set 'false' only after upgrading Render tier"),
+    _entry("MAILBOX_SYNC_INTERVAL_SEC", "runtime", "Scheduler", secret=False, required=False, fmt="Integer 60..900 (default 180)", where="Render env -> DB sync", feature="Quota-aware Gmail/MS Graph sync frequency", validation="Synced to rc7_scheduler_state.mailbox_sync_interval_sec", restart=False, external_approval="None", action="Tune mailbox sync cadence within free-tier quotas"),
+    _entry("CRON_TICK_MAX_SECONDS", "runtime", "Scheduler", secret=False, required=False, fmt="Integer 5..25 (default 15)", where="Render env", feature="Hard per-tick wall-clock and operation timeout budget", validation="Clamped [5, 25] in cron_worker", restart=False, external_approval="None", action="Bound per-tick execution well below pg_net timeout"),
+    _entry("CRON_HTTP_TIMEOUT_MS", "runtime", "Scheduler", secret=False, required=False, fmt="Integer 10000..120000 (default 65000)", where="Render env -> DB sync", feature="pg_net HTTP timeout covering Render Free cold starts + tick budget", validation="Synced to rc7_scheduler_state.http_timeout_ms", restart=False, external_approval="None", action="Maintain >=65000ms on Render Free to tolerate cold starts"),
 ]
 
 _CONFIG_CACHE: dict[str, Any] = {}
@@ -262,9 +268,9 @@ def _valid_marketing_accounts() -> bool:
 def provider_readiness(*, workspace_wa: dict[str, Any] | None = None, db_verified: bool = False) -> dict[str, dict[str, Any]]:
     """Accurate 6-state readiness taxonomy (missing_config, config_present, locally_validated, provider_verified, external_approval_pending, operational)."""
     if __package__:
-        from . import billing, standard_email, telephony
+        from . import billing, cron_worker, standard_email, telephony
     else:
-        import billing, standard_email, telephony
+        import billing, cron_worker, standard_email, telephony
 
     ai_any = _present("AI_CHAT_COMPLETIONS_URL") or _present("AI_API_KEY") or _present("OPENAI_API_KEY")
     ai_ok = _valid_ai_config()
@@ -298,7 +304,15 @@ def provider_readiness(*, workspace_wa: dict[str, Any] | None = None, db_verifie
         std_ok = _flag("ENABLE_STANDARD_EMAIL") and bool(standard_email.profiles())
     except Exception:
         std_ok = False
-    std_state = "locally_validated" if std_ok else ("config_present" if std_any else "missing_config")
+    if std_ok and cron_worker.render_free_hosting():
+        std_state = "external_approval_pending"
+        std_label = "Render Free blocks outbound SMTP ports 25/465/587 — universal IMAP/SMTP blocked until paid Render tier; use HTTPS Gmail/Graph"
+    elif cron_worker.render_free_hosting() and std_any:
+        std_state = "config_present"
+        std_label = "Render Free blocks outbound SMTP ports 25/465/587; universal IMAP/SMTP disabled"
+    else:
+        std_state = "locally_validated" if std_ok else ("config_present" if std_any else "missing_config")
+        std_label = "IMAP/SMTP profiles locally validated" if std_ok else "Standard email disabled or missing profiles"
 
     mkt_any = _present("MARKETING_ACCOUNTS_JSON") or _present("MARKETING_PUBLIC_URL")
     mkt_accounts = _valid_marketing_accounts()
@@ -357,11 +371,24 @@ def provider_readiness(*, workspace_wa: dict[str, Any] | None = None, db_verifie
         web_state = "missing_config"
         web_label = "Supabase or webhook secret missing"
 
+    sched_flag = cron_worker.scheduled_enabled()
+    sched_sec = cron_worker.secret_configured()
+    if sched_flag and sched_sec and db_verified:
+        sched_state = "locally_validated"
+        sched_label = "Scheduled endpoint & secret validated locally (Supabase pg_cron SQL/Vault status checked below)"
+    elif sched_flag or sched_sec or _present("SAGI_CRON_SECRET"):
+        sched_state = "config_present"
+        sched_label = "Partial scheduler configuration: requires ENABLE_SCHEDULED_EXECUTION=true and >=43 char SAGI_CRON_SECRET"
+    else:
+        sched_state = "missing_config"
+        sched_label = "Scheduled execution disabled; relying on external worker or unconfigured"
+
     return {
+        "scheduler": {"state": sched_state, "label": sched_label},
         "website": {"state": web_state, "label": web_label},
         "ai": {"state": ai_state, "label": "AI endpoint & key format validated locally" if ai_ok else "AI endpoint, key, or model invalid or missing"},
         "email_gmail": {"state": gmail_state, "label": "Google OAuth & encryption keys set; CASA AL1 / mailbox verification required" if gmail_ok else "Gmail OAuth credentials missing or incomplete"},
-        "email_imap_smtp": {"state": std_state, "label": "IMAP/SMTP profiles locally validated" if std_ok else "Standard email disabled or missing profiles"},
+        "email_imap_smtp": {"state": std_state, "label": std_label},
         "marketing_email": {"state": mkt_state, "label": mkt_label},
         "voice_calls": {"state": voice_state, "label": voice_label},
         "whatsapp": {"state": wa_state, "label": wa_label},
@@ -410,13 +437,80 @@ class ConfigRollback(BaseModel):
     reason: str = Field(min_length=5, max_length=300)
 
 
+def _scheduler_readiness_summary(providers: dict[str, Any], db_snap: dict[str, Any] | None, *, db_verified: bool) -> dict[str, Any]:
+    if __package__:
+        from . import cron_worker, operations
+    else:
+        import cron_worker, operations
+
+    snap = db_snap if isinstance(db_snap, dict) and db_snap.get("result") == "ok" else {}
+    sched_report = operations.assess_scheduled(snap)
+    cron_obj = snap.get("cron") if isinstance(snap.get("cron"), dict) else {}
+    vj = snap.get("voice_journal") if isinstance(snap.get("voice_journal"), dict) else {}
+    v_rt = cron_worker.voice_runtime_status()
+    v_rt["journal_fresh"] = bool(vj.get("fresh"))
+    v_rt["ready"] = bool(v_rt["ready"] and v_rt["journal_fresh"])
+
+    pending_approvals = [
+        f"{k}: {v['label']}"
+        for k, v in providers.items()
+        if isinstance(v, dict) and v.get("state") in ("external_approval_pending", "locally_validated")
+    ]
+    limitations = [
+        "Render Free blocks outbound SMTP ports 25, 465 and 587 (universal IMAP/SMTP restricted; use HTTPS Gmail/Graph/Resend).",
+        "Render Free lacks persistent POSIX disks (required for real-time voice transcript spooling) and sleeps after 15m idle (~50-60s cold start).",
+        "Render Free includes 750 shared workspace instance hours/month and 512 MB RAM; Supabase Free enforces 500 MB DB, 500K Edge invocations, 5 GB egress, and no automated daily backups.",
+        "Zero monthly cost is limited to free-tier allowances and is not guaranteed above platform quotas.",
+    ]
+    return {
+        "scheduler_enabled": cron_worker.scheduled_enabled(),
+        "cron_installed": bool(cron_obj.get("installed")) if snap else None,
+        "cron_active_jobs": sched_report["cron_active_jobs"] if snap else 0,
+        "scheduler_status": sched_report["scheduler_status"] if snap else ("unavailable" if cron_worker.scheduled_enabled() else "disabled"),
+        "scheduler_secret_configured": cron_worker.secret_configured(),
+        "endpoint_ready": bool(cron_worker.scheduled_enabled() and cron_worker.secret_configured() and db_verified),
+        "last_successful_execution": sched_report["last_completed_execution"],
+        "last_http_status": sched_report["last_http_status"],
+        "last_http_timed_out": sched_report["last_http_timed_out"],
+        "last_outcome": sched_report["last_outcome"],
+        "mailbox_sync_interval_sec": sched_report["mailbox_sync_interval_sec"],
+        "http_timeout_ms": sched_report["http_timeout_ms"],
+        "hosting_limitations": limitations,
+        "pending_provider_approvals": pending_approvals,
+        "voice_runtime_ready": v_rt,
+    }
+
+
 @router.get("/admin/api/config/readiness")
 async def admin_config_readiness(authorization: Auth = None):
     await admin.actor(authorization)
+    if __package__:
+        from . import cron_worker
+    else:
+        import cron_worker
     cfg = await effective_config()
+    db_verified = bool(cfg.get("config_available"))
+    providers = provider_readiness(db_verified=db_verified)
+    db_snap: dict[str, Any] | None = None
+    try:
+        if cron_worker.scheduled_enabled():
+            await cron_worker.sync_scheduler_config(gmail.core().rpc)
+        res = await gmail.core().rpc("rc7_cron_monitoring_snapshot", {})
+        if isinstance(res, dict) and res.get("result") == "ok":
+            db_snap = res
+    except Exception:
+        db_snap = None
+    sched_readiness = _scheduler_readiness_summary(providers, db_snap, db_verified=db_verified)
+    if sched_readiness["endpoint_ready"] and sched_readiness["cron_installed"] and sched_readiness["cron_active_jobs"] > 0:
+        st = sched_readiness["scheduler_status"]
+        providers["scheduler"] = {
+            "state": "operational" if st in ("operational", "idle") else "config_present",
+            "label": f"Supabase Cron & Render bounded endpoint status: {st}",
+        }
     return gmail.no_cache({
         "result": "ok",
-        "providers": provider_readiness(db_verified=bool(cfg.get("config_available"))),
+        "providers": providers,
+        "scheduler_readiness": sched_readiness,
         "effective_config": cfg,
         "env_registry": env_audit_report(),
         "generated_at": datetime.now().astimezone().isoformat(),

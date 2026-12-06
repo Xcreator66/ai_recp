@@ -244,12 +244,13 @@ else: import rc7_api
 app.include_router(rc7_api.router)
 if __package__:
     from .rc7 import phone_proof
-    from . import config_center
+    from . import config_center, cron_worker
 else:
     from rc7 import phone_proof
-    import config_center
+    import config_center, cron_worker
 app.include_router(phone_proof.router)
 app.include_router(config_center.router)
+app.include_router(cron_worker.router)
 
 @app.get('/release-capabilities')
 async def release_capabilities():
