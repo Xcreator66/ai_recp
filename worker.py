@@ -13,20 +13,20 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 if __package__:
     from .automation import cycle
-    from . import gmail, email_recovery
+    from . import config_center, gmail, email_recovery
     from .telephony import cycle as voice_cycle, reconcile_next, cfg as voice_config
     from .notifications import cycle as notification_cycle
     from .marketing import cycle as marketing_cycle
     from .billing import cycle as billing_cycle
-    from .rc7 import independent_calls
+    from .rc7 import followup_worker, independent_calls
 else:
     from automation import cycle
-    import gmail, email_recovery
+    import config_center, gmail, email_recovery
     from telephony import cycle as voice_cycle, reconcile_next, cfg as voice_config
     from notifications import cycle as notification_cycle
     from marketing import cycle as marketing_cycle
     from billing import cycle as billing_cycle
-    from rc7 import independent_calls
+    from rc7 import followup_worker, independent_calls
 
 log = logging.getLogger('receptionist.worker')
 LEASE_SECONDS = 90
@@ -113,8 +113,12 @@ class Supervisor:
     async def recover(self):
         return await gmail.core().rpc('recover_stale_email',{})
     async def run(self):
+        await config_center.effective_config()
         config=voice_config(); count=min(8,config['capacity']) if config else 1
-        jobs=[('email',cycle,15,('processed',),2),('receipts',reconcile_next,5,('checked',),1),
+        jobs=[('email',cycle,15,('processed',),2),
+              ('followups',followup_worker.cycle,10,('processed',),2),
+              ('followup_reconcile',followup_worker.reconcile_uncertain,20,('reconciled',),2),
+              ('receipts',reconcile_next,5,('checked',),1),
               ('notifications',self.notify,30,(),2),('billing',billing_cycle,60,(),2),
               ('recovery',self.recover,60,(),2),('email_monitor',email_recovery.cycle,30,('checked',),5)]
         jobs.append(('marketing',marketing_cycle,15,('processed',),2))

@@ -1,0 +1,1169 @@
+"""Centralized configuration registry, fail-closed DB config cache, honest readiness engine, preferences, WhatsApp & Assistant."""
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+import re
+import time
+from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
+from uuid import UUID, uuid5, NAMESPACE_URL
+
+import httpx
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+if __package__:
+    from . import admin, gmail
+    from .rc7 import whatsapp as wa_proto
+    from .rc7 import whatsapp_service
+else:
+    import admin, gmail
+    from rc7 import whatsapp as wa_proto
+    from rc7 import whatsapp_service
+
+router = APIRouter()
+Auth = Annotated[str | None, Header()]
+
+
+def _entry(
+    key: str,
+    category: str,
+    provider: str,
+    *,
+    secret: bool,
+    required: bool,
+    fmt: str,
+    where: str,
+    feature: str,
+    validation: str,
+    restart: bool,
+    external_approval: str,
+    action: str,
+) -> dict[str, Any]:
+    return {
+        "key": key,
+        "category": category,
+        "provider": provider,
+        "secret": secret,
+        "required": required,
+        "format": fmt,
+        "where": where,
+        "feature": feature,
+        "validation": validation,
+        "restart": restart,
+        "external_approval": external_approval,
+        "action": action,
+    }
+
+
+# Canonical environment registry audited against every os.getenv across backend modules.
+ENV_REGISTRY = [
+    _entry("SUPABASE_URL", "bootstrap", "Supabase", secret=False, required=True, fmt="https://<ref>.supabase.co", where="Render env", feature="All platform persistence", validation="HTTPS URL check + DB RPC ping", restart=True, external_approval="None (project provisioned)", action="Set Supabase project HTTPS URL"),
+    _entry("SUPABASE_PUBLISHABLE_KEY", "bootstrap", "Supabase", secret=False, required=True, fmt="sb_publishable_... / JWT anon", where="Render env", feature="Auth & mobile config", validation="Non-empty project publishable key", restart=True, external_approval="None", action="Set Supabase publishable/anon key"),
+    _entry("SUPABASE_SERVICE_ROLE_KEY", "bootstrap", "Supabase", secret=True, required=True, fmt="sb_secret_... / JWT service_role", where="Render env", feature="Server RPC authorization", validation="Authenticated DB RPC execution", restart=True, external_approval="None", action="Set Supabase service_role secret key"),
+    _entry("WEBHOOK_MASTER_SECRET", "bootstrap", "Platform", secret=True, required=True, fmt=">=43 chars URL-safe base64", where="Render env", feature="Website webhook HMAC signatures", validation="Minimum byte length check", restart=True, external_approval="None", action="Generate >=43 char random secret"),
+    _entry("VOICE_RESULT_SPOOL_DIR", "bootstrap", "POSIX Worker", secret=False, required=False, fmt="POSIX directory path chmod 0700", where="Render persistent disk", feature="Crash-safe voice result journaling", validation="POSIX stat mode 0700 check", restart=True, external_approval="None", action="Mount chmod 0700 persistent POSIX disk"),
+    _entry("SAGI_MONITOR_TOKEN", "secret", "Operations", secret=True, required=False, fmt="Random >=32 chars", where="Render env", feature="/ops/health bearer authentication", validation="Constant-time bearer compare", restart=False, external_approval="None", action="Set operator monitoring token"),
+    _entry("MAINTENANCE_MODE", "runtime", "Platform", secret=False, required=False, fmt="'true' | 'false'", where="Config Center DB (fallback env)", feature="Global dispatch freeze fallback", validation="Strict boolean parse", restart=False, external_approval="None", action="Toggle via Config Center maintenance_mode"),
+    _entry("AI_CHAT_COMPLETIONS_URL", "runtime", "OpenAI/Compatible", secret=False, required=False, fmt="https://<host>/v1/chat/completions", where="Render env", feature="AI drafting & assistant NLP", validation="HTTPS host check without credentials", restart=False, external_approval="None", action="Set HTTPS chat completions URL"),
+    _entry("AI_API_KEY", "secret", "OpenAI/Compatible", secret=True, required=False, fmt="sk-... API key (alias OPENAI_API_KEY)", where="Render env", feature="AI drafting & assistant NLP", validation="Provider API response check", restart=False, external_approval="API billing account active", action="Set funded OpenAI / AI API key"),
+    _entry("AI_MODEL", "runtime", "OpenAI/Compatible", secret=False, required=False, fmt="Model ID (e.g. gpt-4.1-mini)", where="Config Center DB (fallback env)", feature="AI model selection", validation="Regex [A-Za-z0-9._:/-]{2,80}", restart=False, external_approval="None", action="Manage via Config Center ai_model"),
+    _entry("ENABLE_LIVE_EMAIL", "runtime", "Email", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="All live outbound email sends", validation="Flag check in email_engine.send", restart=False, external_approval="None", action="Set 'true' only when mailbox approved"),
+    _entry("ENABLE_AUTO_EMAIL", "runtime", "Email", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Autonomous email replies", validation="Flag check in automation.live_auto()", restart=False, external_approval="None", action="Set 'true' after pilot verification"),
+    _entry("ENABLE_EMAIL_MONITOR", "runtime", "Email", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Mailbox recovery monitor loop", validation="Flag check in email_recovery.cycle()", restart=False, external_approval="None", action="Enable mailbox recovery loop"),
+    _entry("GOOGLE_CLIENT_ID", "secret", "Google OAuth", secret=False, required=False, fmt="<id>.apps.googleusercontent.com", where="Render env", feature="Gmail OAuth inbox/send", validation="OAuth URL + client check", restart=False, external_approval="Google Cloud consent", action="Set Google OAuth Client ID"),
+    _entry("GOOGLE_CLIENT_SECRET", "secret", "Google OAuth", secret=True, required=False, fmt="GOCSPX-...", where="Render env", feature="Gmail OAuth token exchange", validation="OAuth exchange probe", restart=False, external_approval="Google CASA AL1 verification", action="Set OAuth secret + pass CASA AL1"),
+    _entry("GOOGLE_REDIRECT_URI", "runtime", "Google OAuth", secret=False, required=False, fmt="https://<api>/oauth/gmail/callback", where="Render env", feature="Gmail OAuth callback", validation="Exact HTTPS path /oauth/gmail/callback", restart=False, external_approval="Authorized in Google Console", action="Set Gmail OAuth callback URL"),
+    _entry("GMAIL_ENCRYPTION_KEY", "secret", "Google OAuth", secret=True, required=False, fmt="32-byte URL-safe base64", where="Render env", feature="Encrypt stored refresh tokens", validation="32-byte decoded key length check", restart=True, external_approval="None", action="Generate 32-byte Fernet/AES key"),
+    _entry("ENABLE_MICROSOFT_EMAIL", "runtime", "Microsoft Graph", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Microsoft/Outlook OAuth", validation="Flag check in universal_email", restart=False, external_approval="Microsoft Entra verification", action="Enable Microsoft Graph email"),
+    _entry("ENABLE_MICROSOFT_AUTO_EMAIL", "runtime", "Microsoft Graph", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Autonomous Microsoft replies", validation="Flag check in automation/email", restart=False, external_approval="Microsoft Graph production approval", action="Enable automated Outlook email"),
+    _entry("MICROSOFT_CLIENT_ID", "secret", "Microsoft Graph", secret=False, required=False, fmt="UUID", where="Render env", feature="Microsoft Graph OAuth", validation="Non-empty UUID", restart=False, external_approval="Entra publisher verification", action="Set Entra Application Client ID"),
+    _entry("MICROSOFT_CLIENT_SECRET", "secret", "Microsoft Graph", secret=True, required=False, fmt="Client secret string", where="Render env", feature="Microsoft Graph token exchange", validation="OAuth exchange probe", restart=False, external_approval="Entra publisher verification", action="Set Entra Client Secret"),
+    _entry("MICROSOFT_REDIRECT_URI", "runtime", "Microsoft Graph", secret=False, required=False, fmt="https://<api>/oauth/microsoft/callback", where="Render env", feature="Microsoft OAuth callback", validation="Exact HTTPS path /oauth/microsoft/callback", restart=False, external_approval="Registered in Entra", action="Set Microsoft OAuth callback URL"),
+    _entry("ENABLE_STANDARD_EMAIL", "runtime", "IMAP/SMTP", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="IMAP/SMTP domain email", validation="Flag check in standard_email", restart=False, external_approval="None", action="Enable custom domain IMAP/SMTP"),
+    _entry("ENABLE_STANDARD_AUTO_EMAIL", "runtime", "IMAP/SMTP", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Auto-reply on IMAP/SMTP", validation="Flag check in standard_email", restart=False, external_approval="Domain approval per workspace", action="Enable IMAP/SMTP autonomous replies"),
+    _entry("STANDARD_EMAIL_PROFILES", "runtime", "IMAP/SMTP", secret=False, required=False, fmt="JSON map of TLS host/ports", where="Render env", feature="Custom IMAP/SMTP providers", validation="JSON schema parse + TLS port check", restart=False, external_approval="None", action="Configure IMAP/SMTP profile map"),
+    _entry("STANDARD_EMAIL_STARTTLS_PROFILES", "runtime", "IMAP/SMTP", secret=False, required=False, fmt="JSON string array", where="Render env", feature="STARTTLS port 587 profiles", validation="JSON array parse", restart=False, external_approval="None", action="List STARTTLS-only email profiles"),
+    _entry("ENABLE_LIVE_VOICE", "runtime", "Exotel", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Exotel + Sarvam voice subsystem", validation="Checked in telephony.cfg()", restart=False, external_approval="Exotel KYC & virtual number", action="Enable voice adapter configuration"),
+    _entry("ENABLE_RC7_PHONE_PLANNING", "runtime", "Exotel", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Call-first phone queue planning", validation="Flag check in rc7_api & telephony", restart=False, external_approval="None", action="Enable RC7 call planning"),
+    _entry("ENABLE_RC7_PHONE_DISPATCH", "runtime", "Exotel", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Autonomous phone worker loop", validation="Flag check in telephony.independent_enabled()", restart=False, external_approval="Exotel KYC + DLT", action="Enable independent phone worker"),
+    _entry("ENABLE_RC7_EXOTEL_ADAPTER", "runtime", "Exotel", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="ExotelAdapter live outbound dial", validation="Flag check in ExotelAdapter.submit()", restart=False, external_approval="Exotel production approval", action="Enable Exotel outbound dial adapter"),
+    _entry("EXOTEL_VOICE_HOST", "runtime", "Exotel", secret=False, required=False, fmt="'api.in.exotel.com' | 'api.exotel.com'", where="Render env", feature="Exotel REST API host", validation="Allowlisted EXOTEL_HOSTS check", restart=False, external_approval="None", action="Select India/Global Exotel API host"),
+    _entry("EXOTEL_ACCOUNT_COUNTRY", "runtime", "Exotel", secret=False, required=False, fmt="ISO-2 e.g. 'IN'", where="Render env", feature="Exotel number region rules", validation="Country string check", restart=False, external_approval="Exotel KYC", action="Set EXOTEL_ACCOUNT_COUNTRY=IN"),
+    _entry("EXOTEL_ACCOUNT_SID", "secret", "Exotel", secret=True, required=False, fmt="Alphanumeric SID [A-Za-z0-9_-]+", where="Render env", feature="Exotel outbound call API", validation="SAFE_ID regex + Exotel GET probe", restart=False, external_approval="Exotel KYC approval", action="Set Exotel Account SID"),
+    _entry("EXOTEL_API_KEY", "secret", "Exotel", secret=True, required=False, fmt="Exotel API Key", where="Render env", feature="Exotel Basic Auth key", validation="Non-empty credential check", restart=False, external_approval="Exotel KYC approval", action="Set Exotel API Key"),
+    _entry("EXOTEL_API_TOKEN", "secret", "Exotel", secret=True, required=False, fmt="Exotel API Token", where="Render env", feature="Exotel Basic Auth token", validation="Non-empty credential check", restart=False, external_approval="Exotel KYC approval", action="Set Exotel API Token"),
+    _entry("EXOTEL_EVENT_USER", "secret", "Exotel", secret=True, required=False, fmt="Webhook Basic user", where="Render env", feature="Exotel inbound CDR import", validation="Checked in customer_service", restart=False, external_approval="Exotel webhook setup", action="Set Exotel inbound webhook user"),
+    _entry("EXOTEL_EVENT_PASSWORD", "secret", "Exotel", secret=True, required=False, fmt="Webhook Basic password", where="Render env", feature="Exotel inbound CDR import", validation="Checked in customer_service", restart=False, external_approval="Exotel webhook setup", action="Set Exotel inbound webhook password"),
+    _entry("ENABLE_EXOTEL_INBOUND_IMPORT", "runtime", "Exotel", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Inbound missed-call import", validation="Flag check in customer_service", restart=False, external_approval="Exotel passthru applet", action="Enable inbound Exotel call webhooks"),
+    _entry("VOICE_PUBLIC_ORIGIN", "runtime", "Exotel", secret=False, required=False, fmt="https://<backend-host>", where="Render env", feature="Exotel status & media callbacks", validation="HTTPS URL without path/query", restart=False, external_approval="Public TLS domain active", action="Set HTTPS origin for voice callbacks"),
+    _entry("VOICE_CONCURRENT_CHANNELS", "runtime", "Exotel", secret=False, required=False, fmt="Integer 1..1000", where="Render env", feature="Voice worker concurrency", validation="Integer bounds 1..1000 in telephony.cfg()", restart=True, external_approval="Exotel channel quota", action="Set licensed concurrent channel cap"),
+    _entry("VOICE_SIGNING_KEY", "secret", "Exotel", secret=True, required=False, fmt="32-byte base64url", where="Render env", feature="Sign/verify Exotel webhook URLs", validation="32-byte decoded key length check", restart=True, external_approval="None", action="Generate 32-byte webhook signing key"),
+    _entry("VOICE_TRANSCRIPT_KEY", "secret", "Exotel", secret=True, required=False, fmt="32-byte base64url", where="Render env", feature="Encrypt call transcripts", validation="32-byte decoded length & != signing", restart=True, external_approval="None", action="Generate 32-byte transcript cipher key"),
+    _entry("SARVAM_API_KEY", "secret", "Sarvam AI", secret=True, required=False, fmt="Sarvam subscription key", where="Render env", feature="Voice STT & TTS synthesis", validation="Non-empty key in telephony.cfg()", restart=False, external_approval="Sarvam AI active plan", action="Add Sarvam AI subscription key"),
+    _entry("ENABLE_RC7_PHONE_PROOF", "runtime", "Phone Proof", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="OTP phone proof verification", validation="Flag check in phone_proof & worker", restart=False, external_approval="DLT SMS approved", action="Enable OTP phone verification"),
+    _entry("VERIFICATION_SMS_HOST", "runtime", "Exotel DLT SMS", secret=False, required=False, fmt="api.in.exotel.com / api.exotel.com", where="Render env", feature="Verification OTP SMS", validation="Allowlisted host check", restart=False, external_approval="DLT onboarding", action="Set SMS API host"),
+    _entry("VERIFICATION_SMS_SENDER", "runtime", "Exotel DLT SMS", secret=False, required=False, fmt="6-char DLT Header ID", where="Render env", feature="Verification OTP SMS", validation="Non-empty header ID", restart=False, external_approval="TRAI DLT Header approval", action="Set DLT SMS sender header"),
+    _entry("VERIFICATION_SMS_DLT_ENTITY", "runtime", "Exotel DLT SMS", secret=False, required=False, fmt="Numeric DLT PE ID", where="Render env", feature="TRAI DLT compliance", validation="Non-empty Entity ID", restart=False, external_approval="TRAI DLT Principal Entity approval", action="Set DLT Entity ID"),
+    _entry("VERIFICATION_SMS_DLT_TEMPLATE", "runtime", "Exotel DLT SMS", secret=False, required=False, fmt="Numeric DLT Template ID", where="Render env", feature="TRAI DLT OTP SMS", validation="Non-empty Template ID", restart=False, external_approval="TRAI DLT Template approval", action="Set DLT OTP Template ID"),
+    _entry("VERIFICATION_SMS_BODY", "runtime", "Exotel DLT SMS", secret=False, required=False, fmt="DLT message format with {code}", where="Render env", feature="Verification SMS text", validation="Must match approved DLT wording", restart=False, external_approval="TRAI DLT Template match", action="Match exact DLT SMS wording"),
+    _entry("VERIFICATION_HMAC_SECRET", "secret", "Phone Proof", secret=True, required=False, fmt=">=32 chars secret", where="Render env", feature="Verification challenge HMAC", validation="Non-empty secret check", restart=True, external_approval="None", action="Generate HMAC secret for verifications"),
+    _entry("VERIFICATION_EMAIL_API_KEY", "secret", "Resend", secret=True, required=False, fmt="re_... Resend key", where="Render env", feature="Lead verification emails", validation="Non-empty Resend API key", restart=False, external_approval="Verified sending domain", action="Set Resend verification API key"),
+    _entry("VERIFICATION_EMAIL_FROM", "runtime", "Resend", secret=False, required=False, fmt="noreply@<verified-domain>", where="Render env", feature="Lead verification email sender", validation="Valid RFC email format", restart=False, external_approval="Resend domain DNS verified", action="Set verified verification sender"),
+    _entry("ENABLE_PUBLIC_WEBSITE", "runtime", "Public Intake", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Public website enquiry form", validation="Flag check in public_website", restart=False, external_approval="None", action="Enable public intake gateway"),
+    _entry("ENABLE_PUBLIC_BOT_CHECK", "runtime", "Cloudflare", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Turnstile bot verification", validation="Flag check in public_website", restart=False, external_approval="Cloudflare Turnstile site configured", action="Enable Cloudflare Turnstile check"),
+    _entry("ENABLE_PUBLIC_EMAIL_VERIFICATION", "runtime", "Public Intake", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Public form email verification", validation="Flag check in public_website", restart=False, external_approval="Verification email sender ready", action="Enable public email verification"),
+    _entry("ENABLE_PUBLIC_PHONE_VERIFICATION", "runtime", "Public Intake", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Public form OTP phone verification", validation="Flag check in public_website", restart=False, external_approval="DLT SMS approved", action="Enable public phone verification"),
+    _entry("ENABLE_PUBLIC_VERIFIED_RELEASE", "runtime", "Public Intake", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Auto-release verified public leads", validation="Requires all 6 verification flags", restart=False, external_approval="Resend + Turnstile + DLT", action="Enable verified public lead auto-release"),
+    _entry("TURNSTILE_SITE_KEY", "runtime", "Cloudflare", secret=False, required=False, fmt="0x4AAAAAAA...", where="Render env", feature="Public form widget", validation="Non-empty site key", restart=False, external_approval="Cloudflare account", action="Set Cloudflare Turnstile site key"),
+    _entry("TURNSTILE_SECRET_KEY", "secret", "Cloudflare", secret=True, required=False, fmt="0x4AAAAAAA...", where="Render env", feature="Turnstile siteverify check", validation="Siteverify HTTPS response", restart=False, external_approval="Cloudflare account", action="Set Cloudflare Turnstile secret key"),
+    _entry("TURNSTILE_FORM_HOST", "runtime", "Cloudflare", secret=False, required=False, fmt="Hostname allowlist for forms", where="Render env", feature="Turnstile hostname verification", validation="Hostname check", restart=False, external_approval="None", action="Set allowed Turnstile hostname"),
+    _entry("MARKETING_ACCOUNTS_JSON", "secret", "Resend/Marketing", secret=True, required=False, fmt="JSON map {<biz_uuid>: {...}}", where="Render env", feature="Per-workspace Resend & WA campaign creds", validation="JSON schema + sender/secret validation", restart=False, external_approval="Resend DNS + WA templates", action="Configure MARKETING_ACCOUNTS_JSON"),
+    _entry("MARKETING_PUBLIC_URL", "runtime", "Resend/Marketing", secret=False, required=False, fmt="https://<api-origin>", where="Render env", feature="Unsubscribe & media links", validation="HTTPS URL without path", restart=False, external_approval="Public HTTPS domain", action="Set HTTPS origin for marketing links"),
+    _entry("ENABLE_MARKETING_DISPATCH", "runtime", "Resend/Marketing", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Marketing dispatch loop", validation="Flag check in marketing.cycle()", restart=False, external_approval="Resend/Meta approval", action="Enable campaign dispatch loop"),
+    _entry("ENABLE_MARKETING_MEDIA_UPLOAD", "runtime", "Resend/Marketing", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Marketing image/media uploads", validation="Flag check in media_upload", restart=False, external_approval="Supabase Storage bucket configured", action="Enable marketing media upload"),
+    _entry("ENABLE_RC7_CAMPAIGN_SCHEDULING", "runtime", "Resend/Marketing", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Reviewed RC7 campaign scheduling", validation="Flag check in marketing/rc7_api", restart=False, external_approval="None", action="Enable RC7 reviewed campaign approval"),
+    _entry("ENABLE_RC7_CAMPAIGN_DISPATCH", "runtime", "Resend/Marketing", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="RC7 approved campaign sending", validation="Flag check in marketing.cycle()", restart=False, external_approval="Resend / Meta template approval", action="Enable RC7 approved campaign dispatch"),
+    _entry("WHATSAPP_GRAPH_VERSION", "runtime", "Meta WhatsApp", secret=False, required=False, fmt="v21.0 (v[0-9]+\\.[0-9]+)", where="Render env", feature="Meta Cloud Graph API calls", validation="Version regex v\\d+\\.\\d+", restart=False, external_approval="None", action="Set Meta Graph version e.g. v21.0"),
+    _entry("WHATSAPP_WEBHOOK_VERIFY_TOKEN", "secret", "Meta WhatsApp", secret=True, required=False, fmt="Random verify string", where="Render env", feature="GET /whatsapp/webhook challenge", validation="Constant-time hub.verify_token match", restart=False, external_approval="Registered in Meta App Dashboard", action="Set Meta webhook verify token"),
+    _entry("WHATSAPP_APP_SECRET", "secret", "Meta WhatsApp", secret=True, required=False, fmt="Meta App Secret hex", where="Render env", feature="X-Hub-Signature-256 verification", validation="HMAC-SHA256 verification on webhook", restart=False, external_approval="Meta Business Verification", action="Set Meta App Secret"),
+    _entry("WHATSAPP_ACCESS_TOKEN", "secret", "Meta WhatsApp", secret=True, required=False, fmt="Platform System User permanent token", where="Render env", feature="Meta Cloud API (admin-provisioned bindings only)", validation="Requires active DB rc7_whatsapp_provisioned_bindings row", restart=False, external_approval="Meta System User permission", action="Use only for admin-provisioned workspace bindings; per-tenant tokens belong in WHATSAPP_TENANT_TOKENS_JSON"),
+    _entry("WHATSAPP_TENANT_TOKENS_JSON", "secret", "Meta WhatsApp", secret=True, required=False, fmt='JSON {<biz>: {"phone_number_id":..,"token":..}}', where="Render env", feature="Tenant-isolated Meta WA tokens", validation="Strict business+phone_number_id lookup", restart=False, external_approval="Meta Embedded Signup / System User", action="Provision tenant-bound WA token mapping"),
+    _entry("WHATSAPP_DEFAULT_SERVICE_TEMPLATE", "runtime", "Meta WhatsApp", secret=False, required=False, fmt="Approved Meta utility template name", where="Render env", feature="Outbound WhatsApp follow-up outside 24h window", validation="Verified against Meta Graph APPROVED status or admin provision", restart=False, external_approval="Meta template review", action="Set approved utility/service template name if sending outside 24h window"),
+    _entry("WHATSAPP_DEFAULT_TEMPLATE_LANG", "runtime", "Meta WhatsApp", secret=False, required=False, fmt="ISO language code (default 'en')", where="Render env", feature="Template language code", validation="Matched against verified Meta template language", restart=False, external_approval="None", action="Set template language code e.g. en"),
+    _entry("FCM_PROJECT_ID", "runtime", "Firebase", secret=False, required=False, fmt="Firebase GCP project ID", where="Render env", feature="Android push notifications", validation="Non-empty project ID + service JSON", restart=True, external_approval="Firebase project configured", action="Set Firebase project ID"),
+    _entry("GOOGLE_APPLICATION_CREDENTIALS", "secret", "Firebase", secret=True, required=False, fmt="Path to service-account JSON file", where="Render secret file", feature="Firebase Admin SDK auth", validation="File exists & readable JSON on host", restart=True, external_approval="Firebase service account key", action="Mount Firebase service account JSON"),
+    _entry("ENABLE_PUSH", "runtime", "Firebase", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Notification worker push sends", validation="Flag check in notifications.push_enabled()", restart=False, external_approval="Firebase + mobile google-services.json", action="Enable FCM push notifications"),
+    _entry("ENABLE_USAGE_GUARD", "runtime", "Billing/Safety", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Pre-dispatch budget & limit reserve", validation="Required by calls/marketing/whatsapp/email", restart=False, external_approval="None", action="Must be 'true' in production"),
+    _entry("ENABLE_BILLING_DRAFTS", "runtime", "Billing", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Monthly draft invoice generation", validation="Flag check in worker.billing_cycle()", restart=False, external_approval="None", action="Enable draft billing tick"),
+    _entry("ENABLE_BILLDESK", "runtime", "BillDesk", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Online subscription & invoice checkout", validation="billing.cfg() full credential validation", restart=False, external_approval="BillDesk merchant onboarding", action="Enable BillDesk checkout after KYC"),
+    _entry("BILLDESK_ENVIRONMENT", "runtime", "BillDesk", secret=False, required=False, fmt="'production' | 'uat'", where="Render env", feature="Select BillDesk UAT vs production", validation="'production' or 'uat' in billing.cfg()", restart=False, external_approval="BillDesk UAT/Prod signoff", action="Use 'uat' on staging only"),
+    _entry("BILLDESK_UAT_PROJECT_REF", "runtime", "BillDesk", secret=False, required=False, fmt="20-char staging Supabase ref", where="Render env", feature="Bind UAT checkout to non-prod DB", validation="Ref match check != prod project", restart=False, external_approval="None", action="Set isolated staging ref for UAT"),
+    _entry("BILLDESK_MERCHANT_ID", "secret", "BillDesk", secret=True, required=False, fmt="Alphanumeric <=10 chars", where="Render env", feature="BillDesk Neo API", validation="Regex [A-Za-z0-9]{1,10}", restart=False, external_approval="BillDesk merchant onboarding", action="Set BillDesk merchant ID"),
+    _entry("BILLDESK_CLIENT_ID", "secret", "BillDesk", secret=True, required=False, fmt="Non-empty client ID", where="Render env", feature="BillDesk Neo API", validation="Non-empty check in billing.cfg()", restart=False, external_approval="BillDesk merchant onboarding", action="Set BillDesk client ID"),
+    _entry("BILLDESK_SIGN_KEY", "secret", "BillDesk", secret=True, required=False, fmt=">=32 chars signing secret", where="Render env", feature="JWS HMAC request signing", validation="Length >=32 & != enc key", restart=False, external_approval="BillDesk merchant onboarding", action="Set BillDesk signing key"),
+    _entry("BILLDESK_ENC_KEY", "secret", "BillDesk", secret=True, required=False, fmt="Exact 32 bytes encryption key", where="Render env", feature="JWE A256GCM encryption", validation="Exact 32 bytes length check", restart=False, external_approval="BillDesk merchant onboarding", action="Set 32-byte BillDesk encryption key"),
+    _entry("ENABLE_PLATFORM_ADMIN", "runtime", "Platform Admin", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="MFA-protected operator console", validation="Flag check in admin.enabled()", restart=False, external_approval="Admin MFA enrolled", action="Enable operator admin API & console"),
+    _entry("ENABLE_RC7_REVIEW", "runtime", "RC7", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="RC7 workspace review & lifecycle APIs", validation="Flag check in rc7_api.enabled()", restart=False, external_approval="None", action="Set 'true' for RC7 deployments"),
+    _entry("ENABLE_RC7_EMAIL_ONLY_INTAKE", "runtime", "RC7", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Email-only lead intake endpoint", validation="Flag check in rc7_api", restart=False, external_approval="None", action="Enable email-only customer intake"),
+    _entry("ENABLE_RC7_PHONE_ONLY_INTAKE", "runtime", "RC7", secret=False, required=False, fmt="'true' | 'false'", where="Render env", feature="Phone-only lead intake + consent proof", validation="Flag check in rc7_api", restart=False, external_approval="None", action="Enable phone-only intake"),
+]
+
+_CONFIG_CACHE: dict[str, Any] = {}
+_CONFIG_LOADED_AT: float = 0.0
+_CONFIG_TTL_SEC = 30.0
+_CONFIG_DB_REACHABLE: bool = True
+_DEFAULTS = {
+    "ai_model": "gpt-4.1-mini",
+    "call_max_duration_sec": 180,
+    "retry_max_attempts": 3,
+    "maintenance_mode": False,
+    "min_supported_app_version": "1.1.0",
+    "recommended_app_version": "1.1.0",
+    "platform_fee_paise": 75000,
+    "call_minute_paise": 500,
+    "email_paise": 50,
+    "ai_ktoken_paise": 25,
+    "whatsapp_marketing_paise": 100,
+    "whatsapp_ai_paise": 50,
+    "marketing_email_paise": 15,
+}
+
+
+def invalidate_config_cache() -> None:
+    global _CONFIG_LOADED_AT, _CONFIG_DB_REACHABLE
+    _CONFIG_LOADED_AT = 0.0
+    _CONFIG_DB_REACHABLE = True
+    _CONFIG_CACHE.clear()
+
+
+def set_cached_override(values: dict[str, Any]) -> None:
+    """Explicitly populate cache after confirmed DB mutation or test fixture setup."""
+    global _CONFIG_LOADED_AT, _CONFIG_DB_REACHABLE
+    _CONFIG_CACHE.update(values)
+    _CONFIG_LOADED_AT = time.monotonic()
+    _CONFIG_DB_REACHABLE = True
+
+
+async def effective_config(*, strict: bool = False) -> dict[str, Any]:
+    """Fetch authoritative runtime config from PostgreSQL with bounded TTL cache.
+
+    Fail-closed behavior: when SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY are configured
+    for live execution and PostgreSQL is unreachable with no fresh override, strict=True
+    returns maintenance_mode=True and config_available=False rather than permissive defaults.
+    """
+    global _CONFIG_LOADED_AT, _CONFIG_DB_REACHABLE
+    now = time.monotonic()
+    if _CONFIG_CACHE and (now - _CONFIG_LOADED_AT) < _CONFIG_TTL_SEC:
+        return {**_DEFAULTS, **_CONFIG_CACHE, "config_available": _CONFIG_DB_REACHABLE}
+
+    env_maint = os.getenv("MAINTENANCE_MODE", "").strip().lower() == "true"
+    db_configured = _present("SUPABASE_URL") and _present("SUPABASE_SERVICE_ROLE_KEY")
+    if db_configured:
+        try:
+            data = await gmail.core().rpc("rc7_effective_config", {})
+            if isinstance(data, dict):
+                _CONFIG_CACHE.clear()
+                _CONFIG_CACHE.update(data)
+                if env_maint:
+                    _CONFIG_CACHE["maintenance_mode"] = True
+                _CONFIG_LOADED_AT = now
+                _CONFIG_DB_REACHABLE = True
+                return {**_DEFAULTS, **_CONFIG_CACHE, "config_available": True}
+        except Exception:
+            _CONFIG_DB_REACHABLE = False
+            if strict:
+                return {**_DEFAULTS, "maintenance_mode": True, "config_available": False}
+    env_fallback: dict[str, Any] = {}
+    if os.getenv("AI_MODEL", "").strip():
+        env_fallback["ai_model"] = os.getenv("AI_MODEL", "").strip()
+    if env_maint:
+        env_fallback["maintenance_mode"] = True
+    return {**_DEFAULTS, **env_fallback, **_CONFIG_CACHE, "config_available": True}
+
+
+def cached_value(key: str, default: Any = None) -> Any:
+    if key in _CONFIG_CACHE:
+        return _CONFIG_CACHE[key]
+    if key == "ai_model" and os.getenv("AI_MODEL", "").strip():
+        return os.getenv("AI_MODEL", "").strip()
+    return _DEFAULTS.get(key, default)
+
+
+def _present(name: str) -> bool:
+    return bool(os.getenv(name, "").strip())
+
+
+def _flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() == "true"
+
+
+def _valid_ai_config() -> bool:
+    url = os.getenv("AI_CHAT_COMPLETIONS_URL", "").strip()
+    key = os.getenv("AI_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()
+    model = str(cached_value("ai_model", "") or os.getenv("AI_MODEL", "")).strip()
+    u = urlparse(url)
+    return u.scheme == "https" and bool(u.netloc) and not u.username and not u.password and bool(key) and bool(model)
+
+
+def _valid_marketing_accounts() -> bool:
+    raw = os.getenv("MARKETING_ACCOUNTS_JSON", "").strip()
+    if not raw or raw == "{}":
+        return False
+    try:
+        data = json.loads(raw)
+        return isinstance(data, dict) and len(data) > 0
+    except ValueError:
+        return False
+
+
+def provider_readiness(*, workspace_wa: dict[str, Any] | None = None, db_verified: bool = False) -> dict[str, dict[str, Any]]:
+    """Accurate 6-state readiness taxonomy (missing_config, config_present, locally_validated, provider_verified, external_approval_pending, operational)."""
+    if __package__:
+        from . import billing, standard_email, telephony
+    else:
+        import billing, standard_email, telephony
+
+    ai_any = _present("AI_CHAT_COMPLETIONS_URL") or _present("AI_API_KEY") or _present("OPENAI_API_KEY")
+    ai_ok = _valid_ai_config()
+    ai_state = "locally_validated" if ai_ok else ("config_present" if ai_any else "missing_config")
+
+    voice_any = any(_present(k) for k in ("EXOTEL_ACCOUNT_SID", "EXOTEL_API_KEY", "EXOTEL_API_TOKEN", "SARVAM_API_KEY"))
+    try:
+        voice_cfg_ok = telephony.cfg() is not None
+    except Exception:
+        voice_cfg_ok = False
+    voice_runtime_ok = telephony.independent_enabled() and voice_cfg_ok and os.name == "posix" and _present("VOICE_RESULT_SPOOL_DIR")
+    if voice_runtime_ok and _flag("ENABLE_RC7_EXOTEL_ADAPTER") and _flag("ENABLE_USAGE_GUARD"):
+        voice_state = "external_approval_pending"
+        voice_label = "Locally validated (Exotel KYC, DLT & controlled call acceptance required)"
+    elif voice_cfg_ok:
+        voice_state = "locally_validated"
+        voice_label = "Adapter validated locally; dispatch flags or POSIX spool pending"
+    elif voice_any:
+        voice_state = "config_present"
+        voice_label = "Incomplete or invalid Exotel/Sarvam configuration"
+    else:
+        voice_state = "missing_config"
+        voice_label = "Exotel & Sarvam AI credentials missing"
+
+    gmail_any = any(_present(k) for k in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GMAIL_ENCRYPTION_KEY"))
+    gmail_ok = bool(_present("GOOGLE_CLIENT_ID") and _present("GOOGLE_CLIENT_SECRET") and _present("GMAIL_ENCRYPTION_KEY"))
+    gmail_state = "external_approval_pending" if gmail_ok else ("config_present" if gmail_any else "missing_config")
+
+    std_any = _present("STANDARD_EMAIL_PROFILES") or _flag("ENABLE_STANDARD_EMAIL")
+    try:
+        std_ok = _flag("ENABLE_STANDARD_EMAIL") and bool(standard_email.profiles())
+    except Exception:
+        std_ok = False
+    std_state = "locally_validated" if std_ok else ("config_present" if std_any else "missing_config")
+
+    mkt_any = _present("MARKETING_ACCOUNTS_JSON") or _present("MARKETING_PUBLIC_URL")
+    mkt_accounts = _valid_marketing_accounts()
+    if mkt_accounts and _flag("ENABLE_MARKETING_DISPATCH") and _present("MARKETING_PUBLIC_URL"):
+        mkt_state = "external_approval_pending"
+        mkt_label = "Resend sender/webhook & domain verification required"
+    elif mkt_accounts:
+        mkt_state = "locally_validated"
+        mkt_label = "Marketing account map validated; dispatch flag or public URL pending"
+    elif mkt_any:
+        mkt_state = "config_present"
+        mkt_label = "MARKETING_ACCOUNTS_JSON incomplete or invalid JSON"
+    else:
+        mkt_state = "missing_config"
+        mkt_label = "Marketing accounts not configured"
+
+    wa_any = _present("WHATSAPP_WEBHOOK_VERIFY_TOKEN") or _present("WHATSAPP_APP_SECRET") or _present("WHATSAPP_ACCESS_TOKEN") or _present("WHATSAPP_TENANT_TOKENS_JSON")
+    wa_creds = _present("WHATSAPP_WEBHOOK_VERIFY_TOKEN") and _present("WHATSAPP_APP_SECRET") and _present("WHATSAPP_GRAPH_VERSION")
+    if isinstance(workspace_wa, dict) and workspace_wa.get("status") == "connected" and workspace_wa.get("last_verified_at") and workspace_wa.get("verified_waba_id") and wa_creds:
+        wa_state = "provider_verified"
+        wa_label = "Meta Graph API WABA & phone membership verified for this workspace (Meta Business & template approvals governed externally)"
+    elif wa_creds:
+        wa_state = "external_approval_pending"
+        wa_label = "Platform webhook configured; workspace Meta verification & Business approval pending"
+    elif wa_any:
+        wa_state = "config_present"
+        wa_label = "Incomplete WhatsApp webhook/app configuration"
+    else:
+        wa_state = "missing_config"
+        wa_label = "WhatsApp Business Cloud credentials missing"
+
+    pay_any = any(_present(k) for k in ("BILLDESK_MERCHANT_ID", "BILLDESK_UAT_MERCHANT_ID", "ENABLE_BILLDESK"))
+    pay_ok = billing.payment_enabled()
+    pay_state = "locally_validated" if pay_ok else ("external_approval_pending" if pay_any else "missing_config")
+
+    push_any = _present("FCM_PROJECT_ID") or _present("GOOGLE_APPLICATION_CREDENTIALS")
+    push_file_ok = _present("GOOGLE_APPLICATION_CREDENTIALS") and os.path.isfile(os.getenv("GOOGLE_APPLICATION_CREDENTIALS", ""))
+    if _flag("ENABLE_PUSH") and _present("FCM_PROJECT_ID") and push_file_ok:
+        push_state = "locally_validated"
+        push_label = "Firebase Admin SDK credentials present; device FCM token delivery pending physical test"
+    elif push_any:
+        push_state = "config_present"
+        push_label = "FCM_PROJECT_ID, service account file, or ENABLE_PUSH missing"
+    else:
+        push_state = "missing_config"
+        push_label = "Firebase push credentials not configured"
+
+    web_ok = _present("SUPABASE_URL") and _present("WEBHOOK_MASTER_SECRET")
+    if db_verified and web_ok and _flag("ENABLE_PUBLIC_WEBSITE"):
+        web_state = "operational"
+        web_label = "Database verified & website intake active"
+    elif web_ok:
+        web_state = "locally_validated"
+        web_label = "Supabase & webhook keys validated locally"
+    else:
+        web_state = "missing_config"
+        web_label = "Supabase or webhook secret missing"
+
+    return {
+        "website": {"state": web_state, "label": web_label},
+        "ai": {"state": ai_state, "label": "AI endpoint & key format validated locally" if ai_ok else "AI endpoint, key, or model invalid or missing"},
+        "email_gmail": {"state": gmail_state, "label": "Google OAuth & encryption keys set; CASA AL1 / mailbox verification required" if gmail_ok else "Gmail OAuth credentials missing or incomplete"},
+        "email_imap_smtp": {"state": std_state, "label": "IMAP/SMTP profiles locally validated" if std_ok else "Standard email disabled or missing profiles"},
+        "marketing_email": {"state": mkt_state, "label": mkt_label},
+        "voice_calls": {"state": voice_state, "label": voice_label},
+        "whatsapp": {"state": wa_state, "label": wa_label},
+        "payments": {"state": pay_state, "label": "BillDesk JWE/JWS credentials locally validated" if pay_ok else "Merchant onboarding & BillDesk credentials pending"},
+        "notifications": {"state": push_state, "label": push_label},
+    }
+
+
+def env_audit_report() -> list[dict[str, Any]]:
+    rows = []
+    for item in ENV_REGISTRY:
+        k = item["key"]
+        present = _present(k)
+        if k == "AI_API_KEY" and not present and _present("OPENAI_API_KEY"):
+            present = True
+        rows.append({**item, "present": present})
+    return rows
+
+
+# --- Operator Configuration Completion Center (MFA-protected) ---
+
+class RuntimeConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    key: Literal[
+        "ai_model",
+        "call_max_duration_sec",
+        "retry_max_attempts",
+        "maintenance_mode",
+        "min_supported_app_version",
+        "recommended_app_version",
+        "platform_fee_paise",
+        "call_minute_paise",
+        "email_paise",
+        "ai_ktoken_paise",
+        "whatsapp_marketing_paise",
+        "whatsapp_ai_paise",
+        "marketing_email_paise",
+    ]
+    value: Any
+    reason: str = Field(min_length=5, max_length=300)
+
+
+class ConfigRollback(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    history_id: UUID
+    reason: str = Field(min_length=5, max_length=300)
+
+
+@router.get("/admin/api/config/readiness")
+async def admin_config_readiness(authorization: Auth = None):
+    await admin.actor(authorization)
+    cfg = await effective_config()
+    return gmail.no_cache({
+        "result": "ok",
+        "providers": provider_readiness(db_verified=bool(cfg.get("config_available"))),
+        "effective_config": cfg,
+        "env_registry": env_audit_report(),
+        "generated_at": datetime.now().astimezone().isoformat(),
+    })
+
+
+@router.get("/admin/api/config/runtime")
+async def admin_get_runtime_config(authorization: Auth = None):
+    uid = await admin.actor(authorization)
+    res = admin.result(await gmail.core().rpc("rc7_get_platform_config", {"p_actor": uid}))
+    if isinstance(res, dict) and isinstance(res.get("config"), dict) and "platform_fee_paise" in res["config"]:
+        res["config"]["platform_fee_paise"] = {
+            **res["config"]["platform_fee_paise"],
+            "read_only": True,
+            "note": "Governed by approved INR 750/month subscription policy",
+        }
+    return res
+
+
+@router.put("/admin/api/config/runtime")
+async def admin_set_runtime_config(body: RuntimeConfigUpdate, authorization: Auth = None):
+    uid = await admin.actor(authorization)
+    if body.key == "platform_fee_paise":
+        raise HTTPException(422, "platform_fee_paise (INR 750/mo) is read-only under approved commercial policy")
+    res = await gmail.core().rpc("rc7_set_platform_config", {
+        "p_actor": uid,
+        "p_key": body.key,
+        "p_value": body.value,
+        "p_reason": body.reason,
+    })
+    if isinstance(res, dict) and res.get("result") in ("invalid", "read_only"):
+        raise HTTPException(422, res.get("error") or f"Invalid value for {body.key}")
+    out = admin.result(res)
+    invalidate_config_cache()
+    set_cached_override({body.key: body.value})
+    return out
+
+
+@router.post("/admin/api/config/runtime/rollback")
+async def admin_rollback_runtime_config(body: ConfigRollback, authorization: Auth = None):
+    uid = await admin.actor(authorization)
+    res = await gmail.core().rpc("rc7_rollback_platform_config", {
+        "p_actor": uid,
+        "p_history_id": str(body.history_id),
+        "p_reason": body.reason,
+    })
+    out = admin.result(res)
+    invalidate_config_cache()
+    return out
+
+
+# --- Backend-Driven Mobile Capabilities Manifest ---
+
+@router.get("/workspaces/{business}/capabilities")
+async def workspace_capabilities(business: UUID, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    summary = await m.rpc("commercial_summary", {"p_user": uid, "p_business": str(business)})
+    if not isinstance(summary, dict) or summary.get("result") == "forbidden":
+        raise HTTPException(403, "Owner access required")
+    wa = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
+    cfg = await effective_config()
+    rates = dict(summary.get("rates") or {})
+    rates.setdefault("call_minute_paise", cfg["call_minute_paise"])
+    rates.setdefault("email_paise", cfg["email_paise"])
+    rates.setdefault("ai_ktoken_paise", cfg["ai_ktoken_paise"])
+    rates["whatsapp_marketing_paise"] = cfg["whatsapp_marketing_paise"]
+    rates["whatsapp_ai_paise"] = cfg["whatsapp_ai_paise"]
+    rates["marketing_email_paise"] = cfg["marketing_email_paise"]
+    for item in (summary.get("message_rates") or []):
+        if isinstance(item, dict) and item.get("kind") == "whatsapp":
+            rates["whatsapp_ai_paise"] = item.get("unit_price_paise", rates["whatsapp_ai_paise"])
+        elif isinstance(item, dict) and item.get("kind") == "marketing_email":
+            rates["marketing_email_paise"] = item.get("unit_price_paise", rates["marketing_email_paise"])
+
+    return gmail.no_cache({
+        "result": "ok",
+        "app_version": "1.1.0",
+        "min_supported_app_version": str(cfg["min_supported_app_version"]),
+        "recommended_app_version": str(cfg["recommended_app_version"]),
+        "maintenance_mode": bool(cfg["maintenance_mode"]),
+        "effective_runtime": {
+            "ai_model": cfg["ai_model"],
+            "call_max_duration_sec": cfg["call_max_duration_sec"],
+            "retry_max_attempts": cfg["retry_max_attempts"],
+        },
+        "communication_architecture": {
+            "first_line": "call",
+            "second_line": ["whatsapp", "email"],
+            "third_line": "configurable_followups",
+            "orchestrator_mode": "unified",
+        },
+        "providers": provider_readiness(workspace_wa=wa if isinstance(wa, dict) else None, db_verified=True),
+        "workspace_whatsapp": wa if isinstance(wa, dict) else {"status": "not_connected"},
+        "pricing": {
+            "platform_paise": 75000,
+            "rates": rates,
+            "message_rates": summary.get("message_rates", {}),
+            "currency": "INR",
+        },
+        "subscription_status": summary.get("status"),
+    })
+
+
+# --- Configurable Call-First Follow-Up Rules, Customer Preferences & Jobs ---
+
+class FollowupStage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    delay_minutes: Annotated[int, Field(strict=True, ge=1, le=43200)]
+    channel: Literal["call", "whatsapp", "email"]
+    condition: Literal["no_response", "call_unanswered", "callback_requested", "info_requested", "open_enquiry"] = "no_response"
+
+
+class FollowupRulesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    first_contact_channel: Literal["call", "whatsapp", "email"] = "call"
+    initial_delay_minutes: Annotated[int, Field(strict=True, ge=0, le=10080)] = 5
+    stages: list[FollowupStage] = Field(max_length=10)
+    max_attempts: Annotated[int, Field(strict=True, ge=1, le=10)] = 3
+    min_spacing_minutes: Annotated[int, Field(strict=True, ge=15, le=10080)] = 60
+    calling_fallback: Literal["whatsapp", "email", "none"] = "whatsapp"
+
+
+class FollowupJobAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    action: Literal["create", "cancel", "reschedule"]
+    lead_id: UUID | None = None
+    job_id: UUID | None = None
+    channel: Literal["call", "whatsapp", "email"] | None = None
+    scheduled_at: datetime | None = None
+    note: str = Field(default="", max_length=200)
+
+
+class CustomerPreferencesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preferred_channel: Literal["call", "whatsapp", "email"] | None = None
+    calls_allowed: StrictBool = True
+    whatsapp_allowed: StrictBool = True
+    email_allowed: StrictBool = True
+    quiet_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] | None = None
+    quiet_end_hour: Annotated[int, Field(strict=True, ge=0, le=23)] | None = None
+    custom_min_spacing_minutes: Annotated[int, Field(strict=True, ge=15, le=10080)] | None = None
+    callback_requested_at: datetime | None = None
+    callback_channel: Literal["call", "whatsapp", "email"] | None = None
+    info_requested: StrictBool | None = None
+
+
+@router.get("/workspaces/{business}/rc7/followups")
+async def get_followups(business: UUID, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await m.rpc("rc7_get_followup_rules", {"p_user": uid, "p_business": str(business)})
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        raise HTTPException(403, "Owner access required")
+    return gmail.no_cache(res)
+
+
+@router.put("/workspaces/{business}/rc7/followups")
+async def save_followups(business: UUID, body: FollowupRulesInput, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await m.rpc("rc7_save_followup_rules", {
+        "p_user": uid,
+        "p_business": str(business),
+        "p_first_channel": body.first_contact_channel,
+        "p_initial_delay": body.initial_delay_minutes,
+        "p_stages": [s.model_dump(mode="json") for s in body.stages],
+        "p_max_attempts": body.max_attempts,
+        "p_min_spacing": body.min_spacing_minutes,
+        "p_fallback": body.calling_fallback,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        raise HTTPException(403 if res and res.get("result") == "forbidden" else 422, "Unable to save follow-up rules")
+    return gmail.no_cache(res)
+
+
+@router.post("/workspaces/{business}/rc7/followup-jobs")
+async def manage_followup_job(business: UUID, body: FollowupJobAction, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    if body.action in ("create", "reschedule"):
+        cfg = await effective_config(strict=True)
+        if cfg.get("maintenance_mode"):
+            raise HTTPException(503, "Platform is in maintenance mode; scheduling follow-ups is paused")
+    res = await m.rpc("rc7_manage_followup_job", {
+        "p_user": uid,
+        "p_business": str(business),
+        "p_action": body.action,
+        "p_lead": str(body.lead_id) if body.lead_id else None,
+        "p_job": str(body.job_id) if body.job_id else None,
+        "p_channel": body.channel,
+        "p_scheduled_at": body.scheduled_at.isoformat() if body.scheduled_at else None,
+        "p_note": body.note,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        raise HTTPException(403 if res and res.get("result") == "forbidden" else 422, "Follow-up job request rejected")
+    return gmail.no_cache(res)
+
+
+@router.get("/workspaces/{business}/leads/{lead}/preferences")
+async def get_customer_preferences(business: UUID, lead: UUID, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await m.rpc("rc7_get_customer_preferences", {"p_user": uid, "p_business": str(business), "p_lead": str(lead)})
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        raise HTTPException(403 if res and res.get("result") == "forbidden" else 404, "Customer preferences unavailable")
+    return gmail.no_cache(res)
+
+
+@router.put("/workspaces/{business}/leads/{lead}/preferences")
+async def save_customer_preferences(business: UUID, lead: UUID, body: CustomerPreferencesInput, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await m.rpc("rc7_set_customer_preferences", {
+        "p_user": uid,
+        "p_business": str(business),
+        "p_lead": str(lead),
+        "p_pref_channel": body.preferred_channel,
+        "p_calls": body.calls_allowed,
+        "p_whatsapp": body.whatsapp_allowed,
+        "p_email": body.email_allowed,
+        "p_quiet_start": body.quiet_start_hour,
+        "p_quiet_end": body.quiet_end_hour,
+        "p_min_spacing": body.custom_min_spacing_minutes,
+        "p_callback_at": body.callback_requested_at.isoformat() if body.callback_requested_at else None,
+        "p_callback_channel": body.callback_channel,
+        "p_info_requested": body.info_requested,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        raise HTTPException(403 if res and res.get("result") == "forbidden" else 422, "Invalid customer preferences")
+    return gmail.no_cache(res)
+
+
+# --- Multi-Tenant WhatsApp Cloud Lifecycle & Authoritative Send ---
+
+class WhatsAppConnect(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    action: Literal["connect", "disconnect"]
+    phone_number_id: str = Field(default="", max_length=64)
+    display_number: str = Field(default="", max_length=32)
+    waba_id: str = Field(default="", max_length=64)
+
+
+class WhatsAppTemplateRegister(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=128)
+    language: str = Field(default="en", min_length=2, max_length=16)
+    purpose: Literal["service", "utility", "marketing"] = "service"
+
+
+class WhatsAppProvisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    business_id: UUID
+    phone_number_id: str = Field(min_length=3, max_length=64)
+    waba_id: str = Field(min_length=3, max_length=64)
+    display_number: str = Field(min_length=7, max_length=32)
+    active: StrictBool = True
+    reason: str = Field(min_length=5, max_length=300)
+
+
+class WhatsAppTemplateProvisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    business_id: UUID
+    name: str = Field(min_length=1, max_length=128)
+    language: str = Field(default="en", min_length=2, max_length=16)
+    purpose: Literal["service", "utility", "marketing"] = "service"
+    approved: StrictBool = True
+    meta_template_id: str | None = Field(default=None, max_length=128)
+    meta_status: str = Field(default="APPROVED", max_length=32)
+    reason: str = Field(min_length=5, max_length=300)
+
+
+class WhatsAppConsentInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    consented: StrictBool
+    source: str = Field(min_length=3, max_length=120)
+
+
+class WhatsAppSend(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    lead_id: UUID
+    phone: str = Field(min_length=7, max_length=20, pattern=r"^\+?[0-9]{7,16}$")
+    message: str = Field(default="", max_length=2000)
+    purpose: Literal["service", "callback", "follow_up"] = "service"
+    template_name: str | None = Field(default=None, max_length=128)
+    template_language: str = Field(default="en", max_length=16)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+async def _whatsapp_provider_token(business_id: str, phone_number_id: str) -> str | None:
+    return await whatsapp_service.provider_token(gmail.core(), business_id, phone_number_id)
+
+
+@router.post("/admin/api/whatsapp/provision")
+async def admin_provision_whatsapp(body: WhatsAppProvisionRequest, authorization: Auth = None):
+    actor = await admin.actor(authorization)
+    m = gmail.core()
+    res = await m.rpc("rc7_admin_provision_whatsapp", {
+        "p_actor": actor,
+        "p_business": str(body.business_id),
+        "p_phone_number_id": body.phone_number_id,
+        "p_waba_id": body.waba_id,
+        "p_display_number": body.display_number,
+        "p_active": body.active,
+        "p_reason": body.reason,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        st = res.get("result") if isinstance(res, dict) else "invalid"
+        if st == "forbidden":
+            raise HTTPException(403, "Active platform admin required")
+        if st == "conflict":
+            raise HTTPException(409, "Phone Number ID is bound to another workspace")
+        raise HTTPException(422, "Invalid WhatsApp provisioning payload")
+    return gmail.no_cache(res)
+
+
+@router.post("/admin/api/whatsapp/templates/provision")
+async def admin_provision_whatsapp_template(body: WhatsAppTemplateProvisionRequest, authorization: Auth = None):
+    actor = await admin.actor(authorization)
+    m = gmail.core()
+    res = await m.rpc("rc7_whatsapp_register_template", {
+        "p_user": actor,
+        "p_business": str(body.business_id),
+        "p_name": body.name,
+        "p_language": body.language,
+        "p_purpose": body.purpose,
+        "p_approved": body.approved,
+        "p_meta_id": body.meta_template_id,
+        "p_approval_source": "admin_provisioned",
+        "p_meta_status": body.meta_status,
+        "p_actor": actor,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        st = res.get("result") if isinstance(res, dict) else "invalid"
+        raise HTTPException(403 if st == "forbidden" else 422, "Template provisioning rejected")
+    return gmail.no_cache(res)
+
+
+@router.get("/workspaces/{business}/whatsapp")
+async def get_whatsapp(business: UUID, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        raise HTTPException(403, "Owner access required")
+    return gmail.no_cache({**res, "platform_readiness": provider_readiness(workspace_wa=res)["whatsapp"]})
+
+
+@router.post("/workspaces/{business}/whatsapp")
+async def configure_whatsapp(business: UUID, body: WhatsAppConnect, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    if body.action == "connect":
+        # Verify workspace authorization/ownership BEFORE writing phone_number_id (prevents squatting/claiming another tenant's number).
+        st = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
+        if not isinstance(st, dict) or st.get("result") != "ok":
+            raise HTTPException(403, "Owner access required")
+        tok, claimed_by_other = whatsapp_service.tenant_map_token(str(business), body.phone_number_id)
+        if claimed_by_other:
+            raise HTTPException(409, "Phone Number ID is already bound to another workspace")
+        binding = await m.rpc("rc7_whatsapp_check_binding", {"p_business": str(business), "p_phone_number_id": body.phone_number_id})
+        if isinstance(binding, dict) and binding.get("claimed_by_other"):
+            raise HTTPException(409, "Phone Number ID is already bound to another workspace")
+        provisioned_ok = isinstance(binding, dict) and binding.get("provisioned") is True and bool(os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip())
+        if not tok and not provisioned_ok:
+            raise HTTPException(403, "WhatsApp number must have a tenant-scoped token or active administrative provisioning before connecting")
+
+    res = await m.rpc("rc7_whatsapp_configure", {
+        "p_user": uid,
+        "p_business": str(business),
+        "p_action": body.action,
+        "p_phone_number_id": body.phone_number_id,
+        "p_display_number": body.display_number,
+        "p_waba_id": body.waba_id,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        rstate = res.get("result") if isinstance(res, dict) else "invalid"
+        if rstate == "forbidden":
+            raise HTTPException(403, "Owner access required")
+        if rstate == "conflict":
+            raise HTTPException(409, "Phone Number ID is already bound to another workspace")
+        raise HTTPException(422, "Invalid WhatsApp configuration")
+    return gmail.no_cache({**res, "platform_readiness": provider_readiness(workspace_wa=res)["whatsapp"]})
+
+
+@router.post("/workspaces/{business}/whatsapp/verify")
+async def verify_whatsapp(business: UUID, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await whatsapp_service.verify_connection(m, uid, str(business))
+    return gmail.no_cache({**res, "platform_readiness": provider_readiness(workspace_wa=res)["whatsapp"]})
+
+
+@router.post("/workspaces/{business}/whatsapp/templates")
+async def register_whatsapp_template(business: UUID, body: WhatsAppTemplateRegister, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await whatsapp_service.sync_template(
+        m,
+        uid=uid,
+        business=str(business),
+        name=body.name,
+        language=body.language,
+        purpose=body.purpose,
+    )
+    return gmail.no_cache(res)
+
+
+@router.post("/workspaces/{business}/whatsapp/leads/{lead}/consent")
+async def record_whatsapp_consent(business: UUID, lead: UUID, body: WhatsAppConsentInput, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await m.rpc("rc7_record_whatsapp_consent", {
+        "p_user": uid,
+        "p_business": str(business),
+        "p_lead": str(lead),
+        "p_consented": body.consented,
+        "p_source": body.source,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        st = res.get("result") if isinstance(res, dict) else "invalid"
+        raise HTTPException(403 if st == "forbidden" else 404 if st == "missing" else 422, "Unable to update WhatsApp consent")
+    return gmail.no_cache(res)
+
+
+@router.get("/workspaces/{business}/whatsapp/messages")
+async def whatsapp_messages(business: UUID, lead_id: UUID | None = None, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    res = await m.rpc("rc7_whatsapp_history", {
+        "p_user": uid, "p_business": str(business), "p_lead": str(lead_id) if lead_id else None,
+    })
+    if not isinstance(res, dict) or res.get("result") != "ok":
+        raise HTTPException(403, "Owner access required")
+    return gmail.no_cache(res)
+
+
+@router.post("/workspaces/{business}/whatsapp/send")
+async def send_whatsapp_message(
+    business: UUID,
+    body: WhatsAppSend,
+    authorization: Auth = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    idem = (idempotency_key or body.idempotency_key or "").strip()
+    if not idem:
+        # Derive deterministic key per lead + content payload hash (never time.time()).
+        digest = hashlib.sha256(f"{business}:{body.lead_id}:{body.phone}:{body.template_name or ''}:{body.message}".encode()).hexdigest()[:32]
+        idem = f"manual:{digest}"
+
+    out = await whatsapp_service.dispatch(
+        m,
+        uid=uid,
+        business=str(business),
+        lead_id=str(body.lead_id),
+        phone=body.phone,
+        purpose=body.purpose,
+        message=body.message,
+        template_name=body.template_name,
+        template_language=body.template_language,
+        idempotency_key=idem,
+    )
+    if out["outcome"] == "failed":
+        raise HTTPException(422, out.get("error") or "WhatsApp rejected message")
+    if out["outcome"] == "uncertain":
+        raise HTTPException(502, "WhatsApp delivery outcome uncertain; held for reconciliation before retrying")
+    return gmail.no_cache({
+        "result": "ok",
+        "provider_message_id": out["provider_message_id"],
+        "mode": out["mode"],
+        "usage_source_id": out["usage_source_id"],
+        "record": out["record"],
+    })
+
+
+@router.get("/whatsapp/webhook")
+async def whatsapp_webhook_challenge(request: Request):
+    mode = request.query_params.get("hub.mode", "")
+    token = request.query_params.get("hub.verify_token", "")
+    value = request.query_params.get("hub.challenge", "")
+    expected = os.getenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN", "")
+    out = wa_proto.challenge(mode, token, value, expected)
+    if out is None:
+        raise HTTPException(403, "Invalid webhook challenge")
+    return PlainTextResponse(out)
+
+
+@router.post("/whatsapp/webhook")
+async def whatsapp_webhook_ingest(request: Request, x_hub_signature_256: Annotated[str | None, Header()] = None):
+    secret = os.getenv("WHATSAPP_APP_SECRET", "").encode()
+    if not secret:
+        raise HTTPException(503, "WhatsApp webhook secret not configured")
+    raw = await request.body()
+    try:
+        events = wa_proto.parse(raw, x_hub_signature_256 or "", secret)
+    except wa_proto.InvalidWebhook as exc:
+        raise HTTPException(403, str(exc)) from None
+
+    m = gmail.core()
+    accepted = 0
+    quarantined = 0
+    rejected = 0
+    for ev in events:
+        event_ts = datetime.fromtimestamp(ev.timestamp, tz=timezone.utc).isoformat()
+        res = await m.rpc("rc7_whatsapp_ingest", {
+            "p_phone_number_id": ev.phone_id,
+            "p_waba_id": ev.waba,
+            "p_customer_phone": ev.customer,
+            "p_provider_mid": ev.message_id,
+            "p_kind": ev.kind,
+            "p_body": ev.text,
+            "p_status": ev.status,
+            "p_optout": ev.optout_candidate,
+            "p_event_ts": event_ts,
+            "p_contact_name": ev.contact_name,
+        })
+        if isinstance(res, dict) and res.get("result") in ("ok", "duplicate_ignored"):
+            accepted += 1
+        elif isinstance(res, dict) and res.get("result") == "quarantined":
+            quarantined += 1
+        elif isinstance(res, dict) and res.get("result") == "invalid_timestamp":
+            rejected += 1
+    return gmail.no_cache({"result": "ok", "accepted": accepted, "quarantined": quarantined, "rejected": rejected, "total": len(events)})
+
+
+# --- Hardened Sagi Assistant with Real Lead Digest & Verified Execution Receipts ---
+
+class AssistantQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    prompt: str = Field(min_length=1, max_length=1000)
+    lead_id: UUID | None = None
+    confirmation_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{48}$")
+
+
+async def _extract_assistant_intent(prompt: str) -> dict[str, Any]:
+    if _valid_ai_config():
+        url = os.getenv("AI_CHAT_COMPLETIONS_URL", "").strip()
+        key = os.getenv("AI_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()
+        model = str(cached_value("ai_model", "gpt-4.1-mini"))
+        sys_msg = (
+            'Classify the user business request into JSON {"intent":"spending|whatsapp|subscription|pause_automation|'
+            'resume_automation|schedule_callback|pending_followups|summarise_enquiries|diagnostics",'
+            '"delay_minutes":integer_or_null,"channel":"call|whatsapp|email|null"}. JSON only.'
+        )
+        try:
+            async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+                r = await client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={"model": model, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 120},
+                )
+                r.raise_for_status()
+                parsed = json.loads(r.json()["choices"][0]["message"]["content"])
+                if isinstance(parsed, dict) and "intent" in parsed:
+                    return parsed
+        except Exception:
+            pass
+
+    q = prompt.lower()
+    if any(k in q for k in ("spend", "budget", "usage", "cost", "spent")):
+        return {"intent": "spending", "delay_minutes": None, "channel": None}
+    if "whatsapp" in q and not any(k in q for k in ("callback", "schedule", "follow up", "follow-up")):
+        return {"intent": "whatsapp", "delay_minutes": None, "channel": None}
+    if any(k in q for k in ("subscription", "billing", "plan")):
+        return {"intent": "subscription", "delay_minutes": None, "channel": None}
+    if any(k in q for k in ("callback", "follow up", "follow-up", "schedule")):
+        m = re.search(r"(\d+)\s*(min|minute|hour|hr|day)", q)
+        mins = 60
+        if m:
+            n = int(m.group(1))
+            mins = n * (1440 if m.group(2).startswith("day") else 60 if m.group(2).startswith(("hour", "hr")) else 1)
+        elif "tomorrow" in q:
+            mins = 1440
+        ch = "whatsapp" if "whatsapp" in q else ("email" if "email" in q else "call")
+        return {"intent": "schedule_callback" if any(k in q for k in ("callback", "schedule", "call ")) else "pending_followups", "delay_minutes": mins, "channel": ch}
+    if "pause" in q and ("automation" in q or "sagi" in q):
+        return {"intent": "pause_automation", "delay_minutes": None, "channel": None}
+    if "resume" in q or "enable" in q:
+        return {"intent": "resume_automation", "delay_minutes": None, "channel": None}
+    if any(k in q for k in ("enquiry", "enquiries", "attention", "lead", "summarise", "summarize", "summary")):
+        return {"intent": "summarise_enquiries", "delay_minutes": None, "channel": None}
+    return {"intent": "diagnostics", "delay_minutes": None, "channel": None}
+
+
+async def _execute_bound_action(m, uid: str, business: UUID, action_name: str, params: dict[str, Any]) -> tuple[str, str, list[dict[str, str]]]:
+    if action_name == "pause_automation":
+        res = await m.rpc("automation_manage", {"p_user": uid, "p_business": str(business), "p_action": "pause"})
+        ok = isinstance(res, dict) and res.get("result") == "ok" and res.get("enabled") is False
+        return (
+            "Workspace automation is now paused. In-flight provider submissions will reconcile safely.",
+            "completed" if ok else "failed",
+            [{"label": "Open Automation", "target": "Automation"}],
+        )
+
+    cfg = await effective_config(strict=True)
+    if cfg.get("maintenance_mode") or not cfg.get("config_available", True):
+        return (
+            "Platform is in maintenance mode; new autonomous actions and scheduled outreach are blocked.",
+            "failed",
+            [{"label": "Open Automation", "target": "Automation"}],
+        )
+
+    if action_name == "resume_automation":
+        res = await m.rpc("automation_manage", {"p_user": uid, "p_business": str(business), "p_action": "enable", "p_hours": 24})
+        ok = isinstance(res, dict) and res.get("ready") is True
+        return (
+            "Workspace automation is now active." if ok else "Cannot activate yet: complete business knowledge and verify at least one channel.",
+            "completed" if ok else "failed",
+            [{"label": "Open Automation", "target": "Automation"}],
+        )
+
+    if action_name == "schedule_callback":
+        lead_id = params.get("lead_id")
+        delay = max(1, min(43200, int(params.get("delay_minutes") or 60)))
+        channel = str(params.get("channel") or "call")
+        if channel not in ("call", "whatsapp", "email"):
+            return ("Unsupported callback channel.", "failed", [])
+        if not lead_id:
+            return ("Select a customer first to schedule a callback.", "failed", [{"label": "Open Customers", "target": "Customers"}])
+
+        # Verify customer ownership & preferences before queueing.
+        prefs = await m.rpc("rc7_get_customer_preferences", {"p_user": uid, "p_business": str(business), "p_lead": str(lead_id)})
+        if not isinstance(prefs, dict) or prefs.get("result") != "ok":
+            return ("Customer does not belong to this workspace or is unavailable.", "failed", [{"label": "Open Customers", "target": "Customers"}])
+        if (channel == "call" and not prefs.get("calls_allowed", True)) or (channel == "whatsapp" and not prefs.get("whatsapp_allowed", True)) or (channel == "email" and not prefs.get("email_allowed", True)):
+            return (f"Customer preferences block {channel} contact.", "failed", [{"label": "View Customers", "target": "Customers"}])
+
+        when = (datetime.now(timezone.utc) + timedelta(minutes=delay)).isoformat()
+        res = await m.rpc("rc7_manage_followup_job", {
+            "p_user": uid, "p_business": str(business), "p_action": "create",
+            "p_lead": str(lead_id), "p_job": None, "p_channel": channel,
+            "p_scheduled_at": when, "p_note": "Scheduled via Sagi Assistant",
+        })
+        if isinstance(res, dict) and res.get("result") == "ok" and res.get("job_id"):
+            return (
+                f"Queued {channel} follow-up for customer (job {res['job_id']}, due in {delay} min). Worker execution remains subject to spending limits, opt-out checks, and working hours.",
+                "completed",
+                [{"label": "View Follow-ups", "target": "Activity"}],
+            )
+        return ("Could not schedule follow-up; customer may be closed, paused, or opted out.", "failed", [{"label": "View Customers", "target": "Customers"}])
+
+    return ("Unsupported confirmed action.", "failed", [])
+
+
+@router.post("/workspaces/{business}/assistant")
+async def assistant_operate(business: UUID, body: AssistantQuery, authorization: Auth = None):
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    summary = await m.rpc("commercial_summary", {"p_user": uid, "p_business": str(business)})
+    if not isinstance(summary, dict) or summary.get("result") != "ok":
+        raise HTTPException(403, "Owner access required")
+
+    if body.confirmation_token:
+        confirmed = await m.rpc("rc7_confirm_assistant_action", {
+            "p_user": uid, "p_business": str(business), "p_token": body.confirmation_token,
+        })
+        if not isinstance(confirmed, dict) or confirmed.get("result") != "ok":
+            raise HTTPException(409, "Confirmation token is invalid, expired, or already used")
+        reply, status, actions = await _execute_bound_action(
+            m, uid, business, confirmed["action_name"], confirmed.get("parameters") or {}
+        )
+        return gmail.no_cache({
+            "result": "ok", "reply": reply, "action": confirmed["action_name"],
+            "status": status, "receipt_id": confirmed.get("receipt_id"), "suggested_actions": actions,
+        })
+
+    parsed = await _extract_assistant_intent(body.prompt)
+    intent = parsed.get("intent", "diagnostics")
+    readiness = provider_readiness(db_verified=True)
+    wa = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
+    followups = await m.rpc("rc7_get_followup_rules", {"p_user": uid, "p_business": str(business)})
+    feed = await m.rpc("notification_feed", {"p_user": uid, "p_business": str(business)})
+
+    if intent == "spending":
+        finalized = (summary.get("monthly_finalized_paise") or 0) / 100
+        pending = (summary.get("monthly_pending_paise") or 0) / 100
+        limit = (summary.get("monthly_limit_paise") or 0) / 100
+        remaining = max(0.0, limit - finalized - pending)
+        reply = f"₹{finalized:.2f} finalized and ₹{pending:.2f} pending this month, with ₹{remaining:.2f} remaining under your ₹{limit:.2f} monthly limit."
+        action_name, status, actions = "spending_today", "completed", [{"label": "Manage spending limits", "target": "Usage & spending limits"}]
+    elif intent == "whatsapp":
+        wa_state = wa.get("status", "not_connected") if isinstance(wa, dict) else "not_connected"
+        reply = f"WhatsApp workspace status is {wa_state.replace('_', ' ')}. Platform Meta readiness: {readiness['whatsapp']['label']}."
+        action_name, status, actions = "check_whatsapp", "completed", [{"label": "Open WhatsApp settings", "target": "WhatsApp"}]
+    elif intent == "subscription":
+        sub = summary.get("status", "unknown")
+        reply = f"Subscription is {sub}. Platform charge is ₹750.00/month plus metered usage."
+        action_name, status, actions = "subscription_status", "completed", [{"label": "Open Subscription & billing", "target": "Subscription & billing"}]
+    elif intent == "pending_followups":
+        upcoming = followups.get("upcoming_jobs", []) if isinstance(followups, dict) else []
+        reply = f"You have {len(upcoming)} scheduled follow-up job(s). First contact defaults to {followups.get('first_contact_channel', 'call')}."
+        action_name, status, actions = "pending_followups", "completed", [{"label": "Open Follow-ups", "target": "Activity"}, {"label": "Edit rules", "target": "Automation"}]
+    elif intent == "summarise_enquiries":
+        digest = await m.rpc("rc7_lead_digest", {"p_user": uid, "p_business": str(business), "p_lead": str(body.lead_id) if body.lead_id else None})
+        leads = digest.get("leads", []) if isinstance(digest, dict) and digest.get("result") == "ok" else []
+        if leads:
+            lines = [
+                f"{x.get('name', 'Customer')} ({x.get('status', 'new')}): {x.get('subject', 'Enquiry')} — \"{(x.get('enquiry_excerpt') or '').strip()[:80]}\" [{x.get('active_followups', 0)} active follow-up(s)]"
+                for x in leads[:4]
+            ]
+            reply = f"{digest.get('open_count', len(leads))} open enquiry(ies): " + " | ".join(lines)
+        else:
+            health = feed.get("health", {}) if isinstance(feed, dict) else {}
+            reply = f"No open customer enquiries recorded yet. Automation is {'active' if health.get('automation_enabled') else 'paused'}."
+        action_name, status, actions = "summarise_enquiries", "completed", [{"label": "View Customers", "target": "Customers"}, {"label": "View Activity", "target": "Activity"}]
+    elif intent in ("pause_automation", "resume_automation", "schedule_callback"):
+        params = {
+            "lead_id": str(body.lead_id) if body.lead_id else None,
+            "delay_minutes": parsed.get("delay_minutes") or 60,
+            "channel": parsed.get("channel") or "call",
+        }
+        if intent == "schedule_callback" and not body.lead_id:
+            reply = "Open a specific customer first so I can bind the scheduled callback to that customer."
+            action_name, status, actions = "schedule_callback", "rejected", [{"label": "Open Customers", "target": "Customers"}]
+        else:
+            desc = (
+                "Pause workspace automation" if intent == "pause_automation"
+                else "Activate workspace automation" if intent == "resume_automation"
+                else f"Queue {params['channel']} follow-up in {params['delay_minutes']} minutes"
+            )
+            rec = await m.rpc("rc7_record_assistant_action", {
+                "p_user": uid, "p_business": str(business), "p_action": intent,
+                "p_params": params, "p_status": "authorized", "p_detail": desc,
+            })
+            tok = rec.get("confirmation_token") if isinstance(rec, dict) else None
+            return gmail.no_cache({
+                "result": "ok",
+                "reply": f"{desc}. Tap confirm below to execute with your workspace authorization.",
+                "action": intent,
+                "status": "authorized",
+                "confirmation_token": tok,
+                "receipt_id": rec.get("receipt_id") if isinstance(rec, dict) else None,
+                "suggested_actions": [{"label": f"Confirm: {desc}", "target": f"token:{tok}"}] if tok else [],
+            })
+    else:
+        issues = [f"{k}: {v['label']}" for k, v in readiness.items() if v["state"] != "operational"]
+        reply = "Integration diagnostics: " + ("; ".join(issues[:4]) if issues else "All configured channels are operational.")
+        action_name, status, actions = "diagnostics", "completed", [{"label": "Open Connected services", "target": "Connected services"}]
+
+    receipt = await m.rpc("rc7_record_assistant_action", {
+        "p_user": uid, "p_business": str(business), "p_action": action_name,
+        "p_params": {"lead_id": str(body.lead_id) if body.lead_id else None},
+        "p_status": status, "p_detail": reply[:300],
+    })
+    return gmail.no_cache({
+        "result": "ok", "reply": reply, "action": action_name, "status": status,
+        "receipt_id": receipt.get("receipt_id") if isinstance(receipt, dict) else None, "suggested_actions": actions,
+    })

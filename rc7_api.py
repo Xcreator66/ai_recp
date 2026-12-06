@@ -151,6 +151,11 @@ async def review_campaign(business: UUID,body: CampaignReview,authorization: Aut
 
 @router.post('/marketing/campaign-approve')
 async def approve_campaign(business: UUID,body: CampaignApproval,authorization: Auth=None):
+    if __package__: from . import config_center
+    else: import config_center
+    cfg_rt = await config_center.effective_config(strict=True)
+    if cfg_rt.get('maintenance_mode') or not cfg_rt.get('config_available', True):
+        raise HTTPException(503, 'Platform is in maintenance mode; campaign approvals are paused')
     return await campaign(business,body,authorization,body.approval)
 
 
@@ -256,6 +261,12 @@ async def save_phone_settings(business: UUID, body: PhoneAutomation, authorizati
 async def set_phone_plan(business: UUID, lead: UUID, body: PhonePlan, authorization: Auth=None):
     if not phone_planning_enabled():
         raise HTTPException(404, 'Phone planning is unavailable')
+    if body.action == 'schedule':
+        if __package__: from . import config_center
+        else: import config_center
+        cfg_rt = await config_center.effective_config(strict=True)
+        if cfg_rt.get('maintenance_mode') or not cfg_rt.get('config_available', True):
+            raise HTTPException(503, 'Platform is in maintenance mode; scheduling new calls is paused')
     result = await call(business, authorization, 'rc7_phone_plan',
                         ('scheduled', 'already_scheduled', 'cancelled', 'blocked'),
                         p_lead=str(lead), p_action=body.action)

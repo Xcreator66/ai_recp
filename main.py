@@ -93,7 +93,20 @@ async def user_id(authorization):
     except (httpx.HTTPError,ValueError,KeyError): raise HTTPException(503,'Authentication unavailable')
 
 @app.get('/health')
-async def health(): return {'version':APP_VERSION,'live_email_enabled':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true','automatic_sending':os.getenv('ENABLE_LIVE_EMAIL','').lower()=='true' and os.getenv('ENABLE_AUTO_EMAIL','').lower()=='true','status':'running'}
+async def health():
+    if __package__: from . import config_center
+    else: import config_center
+    cfg = await config_center.effective_config()
+    maint = bool(cfg.get('maintenance_mode'))
+    return {
+        'version': APP_VERSION,
+        'min_supported_app_version': cfg.get('min_supported_app_version', '1.1.0'),
+        'maintenance_mode': maint,
+        'ai_model': cfg.get('ai_model'),
+        'live_email_enabled': os.getenv('ENABLE_LIVE_EMAIL', '').lower() == 'true',
+        'automatic_sending': os.getenv('ENABLE_LIVE_EMAIL', '').lower() == 'true' and os.getenv('ENABLE_AUTO_EMAIL', '').lower() == 'true',
+        'status': 'maintenance' if maint else 'running',
+    }
 
 async def manage(business_id, action, auth):
     uid=await user_id(auth)
@@ -231,9 +244,12 @@ else: import rc7_api
 app.include_router(rc7_api.router)
 if __package__:
     from .rc7 import phone_proof
+    from . import config_center
 else:
     from rc7 import phone_proof
+    import config_center
 app.include_router(phone_proof.router)
+app.include_router(config_center.router)
 
 @app.get('/release-capabilities')
 async def release_capabilities():

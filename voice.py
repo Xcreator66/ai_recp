@@ -54,6 +54,38 @@ async def eligibility(business:UUID,call:UUID,authorization:Annotated[str|None,H
     m=gmail.core();uid=await m.user_id(authorization)
     return gmail.no_cache(email.check_result(await m.rpc('voice_check',{'p_user':uid,'p_business':str(business),'p_call':str(call)})))
 
+INFO_CUE = re.compile(r'(price|cost|quote|rate|brochure|spec|detail|catalog|catalogue|send|email|whatsapp|minimum\s+order|moq|\?)', re.I)
+CALLBACK_CUE = re.compile(r'(?:\b(?:call(?:\s+me)?\s*back|callback|call\s+(?:me\s+)?later|call\s+tomorrow|ring\s+me)\b.*?(\d+)\s*(?:min|minute|minutes)?|\b(?:call(?:\s+me)?\s*back|callback|call\s+(?:me\s+)?later|call\s+tomorrow|ring\s+me)\b)', re.I)
+
+
+def classify_structured_outcome(outcome: str, turns: list[dict], answered: int = 0) -> tuple[str, str | None, int | None]:
+    """Map raw voice outcome + customer turns to structured engagement outcome & requirements."""
+    customer_utterances = [
+        str(t.get('text', '')).strip()
+        for t in (turns or [])
+        if isinstance(t, dict) and t.get('speaker') == 'customer' and t.get('text')
+    ]
+    req_summary = '; '.join(customer_utterances[-5:])[:500] or None
+    joined = ' '.join(customer_utterances)
+    if outcome == 'stop_requested':
+        return 'opted_out', req_summary, None
+    if outcome == 'declined':
+        return 'refused', req_summary, None
+    if outcome == 'needs_you':
+        return 'human_assistance_required', req_summary, None
+    if outcome in ('unavailable', 'interrupted', 'error'):
+        return 'uncertain', req_summary, None
+    if outcome == 'completed':
+        cb_match = CALLBACK_CUE.search(joined)
+        if cb_match:
+            mins = int(cb_match.group(1)) if cb_match.group(1) and 5 <= int(cb_match.group(1)) <= 1440 else 60
+            return 'callback_requested', req_summary, mins
+        if INFO_CUE.search(joined) or answered > 0:
+            return 'information_requested', req_summary, None
+        return 'completed', req_summary, None
+    return 'uncertain', req_summary, None
+
+
 async def conversation(data:Conversation,knowledge,metering=None,context=None,history=None):
     """Knowledge-grounded response selection; transport owns consent and persistence."""
     intro,hand,stop,end=SCRIPTS[data.language]
@@ -86,4 +118,5 @@ async def conversation(data:Conversation,knowledge,metering=None,context=None,hi
                 turns.append({'speaker':'assistant','text':hand});outcome='needs_you';break
             turns.append({'speaker':'assistant','text':'\n'.join(x['quote'] for x in evidence)});answered+=1
         else: turns.append({'speaker':'assistant','text':end})
-    return {'outcome':outcome,'transcript':turns,'summary':{'questions_answered':answered,'outcome':outcome,'needs_owner':outcome=='needs_you','stop_requested':outcome=='stop_requested'}}
+    structured_outcome, captured_requirements, cb_delay = classify_structured_outcome(outcome, turns, answered)
+    return {'outcome':outcome,'structured_outcome':structured_outcome,'captured_requirements':captured_requirements,'callback_delay_minutes':cb_delay,'transcript':turns,'summary':{'questions_answered':answered,'outcome':outcome,'structured_outcome':structured_outcome,'captured_requirements':captured_requirements,'needs_owner':outcome=='needs_you','stop_requested':outcome=='stop_requested'}}

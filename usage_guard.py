@@ -12,7 +12,7 @@ async def reserve(business, kind, source):
     if os.getenv('ENABLE_USAGE_GUARD','').lower() != 'true':
         raise HTTPException(503, 'Usage protection disabled; no new action submitted')
     try:
-        if kind not in ('ai','email','call'): raise ValueError('invalid kind')
+        if kind not in ('ai','email','call','whatsapp'): raise ValueError('invalid kind')
         result = await gmail.core().rpc('usage_reserve_rc6', {
             'p_business': str(UUID(str(business))), 'p_kind': kind,
             'p_source': str(UUID(str(source)))})

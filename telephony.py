@@ -7,9 +7,9 @@ import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 if __package__:
-    from . import gmail, voice, automation, call_results
+    from . import gmail, voice, automation, call_results, config_center
 else:
-    import gmail, voice, automation, call_results
+    import gmail, voice, automation, call_results, config_center
 router=APIRouter()
 EXOTEL_HOSTS=frozenset(('api.in.exotel.com','api.exotel.com'))
 SAFE_ID=re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -56,11 +56,15 @@ def provider_url(c):
     if host not in EXOTEL_HOSTS:raise ValueError('Invalid Exotel voice host')
     return f"https://{host}/v1/Accounts/{c['account']}/Calls"
 def request_fields(c,call,*,max_seconds=180):
+    if __package__: from . import config_center
+    else: import config_center
     if type(max_seconds) is not int or not 1<=max_seconds<=180:raise ValueError('Invalid call duration')
+    cfg_cap = config_center._CONFIG_CACHE.get('call_max_duration_sec')
+    effective_max = min(max_seconds, int(cfg_cap)) if isinstance(cfg_cap, int) and 1 <= cfg_cap <= 180 else max_seconds
     media=c['url'].replace('https://','wss://',1)+f"/voice/media/{c['b']}/{call}?sample-rate=16000&sig={signature(c,call,'media')}"
     callback=c['url']+f"/voice/status/{c['b']}/{call}?sig={signature(c,call,'status')}"
     if len(media)>600:raise ValueError('Media URL too long')
-    return {'From':c['phone'],'CallerId':c['caller'],'StreamUrl':media,'StreamType':'bidirectional','Record':'false','TimeLimit':str(max_seconds),'CustomField':call,'StatusCallback':callback,'StatusCallbackEvents[]':'terminal'}
+    return {'From':c['phone'],'CallerId':c['caller'],'StreamUrl':media,'StreamType':'bidirectional','Record':'false','TimeLimit':str(effective_max),'CustomField':call,'StatusCallback':callback,'StatusCallbackEvents[]':'terminal'}
 
 async def dial(c,call,*,max_seconds=180):
     # One POST only. Any timeout or malformed receipt is ambiguous, never retried.
@@ -79,6 +83,8 @@ async def details(c,sid):
 async def cycle():
     config=cfg()
     if not config or not automation.live_auto():return 'disabled'
+    cfg_rt = await config_center.effective_config(strict=True)
+    if cfg_rt.get('maintenance_mode') or not cfg_rt.get('config_available', True):return 'maintenance'
     m=gmail.core();r=await m.rpc('telephony_candidate',{'p_capacity':config['capacity']})
     if r.get('result')!='ok':return 'idle'
     if not PHONE.fullmatch(r.get('phone') or '') or not re.fullmatch(r'\+?[0-9]{8,16}',r.get('caller') or ''):return 'blocked'
@@ -329,6 +335,16 @@ async def media(ws:WebSocket,business:UUID,call:UUID,sig:str=''):
         if outcome not in ('needs_you','stop_requested'):outcome='error'
     finally:
         if claimed:
-            await call_results.persist({**args,'p_sid':sid,'p_outcome':outcome,'p_cipher':encrypted(c,call,turns) if consented else None,'p_questions':answered},m.rpc)
+            s_out, s_req, s_cb = voice.classify_structured_outcome(outcome, turns if consented else [], answered)
+            await call_results.persist({
+                **args,
+                'p_sid': sid,
+                'p_outcome': outcome,
+                'p_cipher': encrypted(c, call, turns) if consented else None,
+                'p_questions': answered,
+                'p_structured_outcome': s_out,
+                'p_requirements': s_req,
+                'p_callback_delay_minutes': s_cb,
+            }, m.rpc)
         try:await ws.close()
         except RuntimeError:pass

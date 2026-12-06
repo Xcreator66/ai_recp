@@ -49,6 +49,7 @@ class Event:
     text: str | None = field(default=None, repr=False)
     status: str | None = None
     optout_candidate: bool = False
+    contact_name: str | None = field(default=None, repr=False)
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -103,6 +104,14 @@ def parse(raw: bytes, signature: str, secret: bytes) -> tuple[Event, ...]:
             if value.get('messaging_product') != 'whatsapp':
                 raise InvalidWebhook('wrong messaging product')
             phone = _str(_dict(value.get('metadata')).get('phone_number_id'), NUMERIC)
+            contact_names: dict[str, str] = {}
+            for contact in _list(value.get('contacts', [])):
+                if isinstance(contact, dict):
+                    wa_id = contact.get('wa_id')
+                    prof = contact.get('profile')
+                    cname = prof.get('name') if isinstance(prof, dict) else None
+                    if isinstance(wa_id, str) and isinstance(cname, str) and cname.strip():
+                        contact_names[wa_id] = cname.strip()[:120]
             for msg in _list(value.get('messages', [])):
                 msg = _dict(msg)
                 customer = _str(msg.get('from'), PHONE)
@@ -116,7 +125,7 @@ def parse(raw: bytes, signature: str, secret: bytes) -> tuple[Event, ...]:
                         raise InvalidWebhook('invalid message text')
                 # Unsupported media/interactive content gets a review event only.
                 stop = body is not None and ' '.join(body.casefold().strip().split()).rstrip('.!') in STOP_WORDS
-                events.append(Event(waba, phone, mid, 'text' if body is not None else 'review', ts, customer, body, optout_candidate=stop))
+                events.append(Event(waba, phone, mid, 'text' if body is not None else 'review', ts, customer, body, optout_candidate=stop, contact_name=contact_names.get(customer)))
             for receipt in _list(value.get('statuses', [])):
                 receipt = _dict(receipt)
                 status = receipt.get('status')

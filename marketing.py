@@ -243,6 +243,11 @@ async def withdraw(business: UUID, body: Address, authorization: Auth=None):
 
 @router.post(ROOT+'/schedule')
 async def schedule(business: UUID, body: Schedule, authorization: Auth=None):
+    if __package__: from . import config_center
+    else: import config_center
+    cfg_rt = await config_center.effective_config(strict=True)
+    if cfg_rt.get('maintenance_mode') or not cfg_rt.get('config_available', True):
+        raise HTTPException(503, 'Platform is in maintenance mode; campaign scheduling is paused')
     if rc7_scheduling_enabled():
         raise HTTPException(409,'Review and approve the exact campaign audience in the updated app.')
     state = await manage(business, authorization, 'status')
@@ -528,6 +533,11 @@ async def submit(job, cfg):
 async def cycle():
     if not dispatch_enabled():
         return 'disabled'
+    if __package__: from . import config_center
+    else: import config_center
+    cfg_rt = await config_center.effective_config(strict=True)
+    if cfg_rt.get('maintenance_mode') or not cfg_rt.get('config_available', True):
+        return 'maintenance'
     accounts = settings()
     paths = routes(accounts)
     if not paths:

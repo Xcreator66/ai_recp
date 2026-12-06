@@ -1,26 +1,26 @@
 """Opt-in autonomous operations; all privileged RPCs stay on server."""
 import os,re
-from typing import Annotated,Literal
+from typing import Annotated, Literal
 from uuid import UUID
 from fastapi import APIRouter,Header,HTTPException
-from pydantic import BaseModel,ConfigDict,StrictBool
+from pydantic import BaseModel,ConfigDict,Field,StrictBool
 if __package__:
-    from . import gmail,email_engine as email
+    from . import config_center, gmail,email_engine as email
 else:
-    import gmail,email_engine as email
+    import config_center, gmail,email_engine as email
 router=APIRouter()
 
 def core(): return gmail.core()
 def live_auto(): return all(os.getenv(k,'').lower()=='true' for k in ('ENABLE_LIVE_EMAIL','ENABLE_AUTO_EMAIL'))
 class Enable(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    followup_hours:Literal[24,48]=24
+    followup_hours:Annotated[int,Field(strict=True,ge=1,le=720)]=24
     public_knowledge_confirmed:StrictBool
 
 async def manage(b,action,auth,hours=24):
     m=core();uid=await m.user_id(auth)
     result=email.check_result(await m.rpc('automation_manage',{'p_user':uid,'p_business':str(b),'p_action':action,'p_hours':hours}))
-    return gmail.no_cache({**result,'platform_enabled':live_auto()})
+    return gmail.no_cache({**result,'followup_hours':hours,'platform_enabled':live_auto()})
 @router.get('/workspaces/{business}/automation')
 async def status(business:UUID,authorization:Annotated[str|None,Header()]=None):return await manage(business,'status',authorization)
 @router.post('/workspaces/{business}/automation/enable')
@@ -44,6 +44,8 @@ def needs_review(ctx):
 async def process(b,lead):
     m=core()
     if not live_auto():return 'disabled'
+    cfg = await config_center.effective_config(strict=True)
+    if cfg.get('maintenance_mode') or not cfg.get('config_available', True):return 'maintenance'
     data=await m.rpc('automation_claim',{'p_business':b,'p_lead':lead})
     if data.get('result')!='ok':return 'blocked'
     d=data['draft_id'];ctx=data['context'];ctx['_usage_guard']=(b,d)
@@ -62,6 +64,8 @@ async def process(b,lead):
 async def cycle():
     """One bounded tenant cycle; mailbox sync precedes sends/plans. Never retries ambiguous delivery."""
     if not live_auto():return 'disabled'
+    cfg = await config_center.effective_config(strict=True)
+    if cfg.get('maintenance_mode') or not cfg.get('config_available', True):return 'maintenance'
     m=core();data=await m.rpc('automation_next',{})
     if data.get('result')!='ok':return 'idle'
     b=data['business_id'];uid=data['owner_user_id']

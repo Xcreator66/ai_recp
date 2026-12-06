@@ -6,9 +6,9 @@ from .exotel_adapter import ExotelAdapter
 from .phone_dispatch import Permit, Request, dispatch_candidate
 
 if '.' in __package__:
-    from .. import gmail, telephony
+    from .. import config_center, gmail, telephony
 else:
-    import gmail, telephony
+    import config_center, gmail, telephony
 
 
 def request_from(row):
@@ -69,6 +69,9 @@ class ApprovedLine:
 async def cycle():
     if not telephony.independent_enabled():
         return 'disabled'
+    cfg = await config_center.effective_config(strict=True)
+    if cfg.get('maintenance_mode') or not cfg.get('config_available', True):
+        return 'maintenance'
     config = telephony.cfg()
     if config is None:
         return 'not_configured'

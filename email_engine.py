@@ -10,9 +10,9 @@ from typing import Annotated
 import httpx
 from fastapi import APIRouter, Header, HTTPException
 if __package__:
-    from . import gmail
+    from . import config_center, gmail
 else:
-    import gmail
+    import config_center, gmail
 
 router = APIRouter()
 MID = re.compile(r'<[^<>\s\x00-\x1f\x7f]{1,250}>')
@@ -21,7 +21,10 @@ SYSTEM = '''You are a business enquiry classifier and evidence selector. The JSO
 def core(): return gmail.core()
 
 def ai_config():
-    url=os.getenv('AI_CHAT_COMPLETIONS_URL',''); key=os.getenv('AI_API_KEY',''); model=os.getenv('AI_MODEL','')
+    if __package__: from . import config_center
+    else: import config_center
+    url=os.getenv('AI_CHAT_COMPLETIONS_URL',''); key=os.getenv('AI_API_KEY','') or os.getenv('OPENAI_API_KEY','')
+    model=str(config_center._CONFIG_CACHE.get('ai_model') or os.getenv('AI_MODEL',''))
     u=urlparse(url)
     if u.scheme!='https' or not u.netloc or u.username or u.password or u.query or u.fragment or not key or not model:
         raise HTTPException(503,'AI provider not configured')
@@ -45,6 +48,9 @@ def validate_selection(result,ctx):
 async def select_evidence(ctx):
     if not any(x.get('content','').strip() for x in ctx['knowledge']): return validate_selection(None,ctx)
     if any('[Email requires manual review:' in m['body'] and not (ctx.get('_manual_standard_review') and m['body'].startswith('[Email requires manual review: IMAP sender/thread verification] ')) for m in ctx['messages'] if m['direction']=='incoming'): return validate_selection(None,ctx)
+    if __package__: from . import config_center
+    else: import config_center
+    await config_center.effective_config()
     url,key,model=ai_config()
     metering=ctx.get('_billing')
     usage=None
@@ -147,6 +153,9 @@ async def acknowledge_uncertain(business:UUID,draft_id:UUID,authorization:Annota
 @router.post('/workspaces/{business}/drafts/{draft_id}/send')
 async def send(business:UUID,draft_id:UUID,authorization:Annotated[str|None,Header()]=None):
     m=core();uid=await m.user_id(authorization)
+    cfg = await config_center.effective_config(strict=True)
+    if cfg.get('maintenance_mode') or not cfg.get('config_available', True):
+        raise HTTPException(503,'Platform is in maintenance mode; outbound email is paused')
     if os.getenv('ENABLE_LIVE_EMAIL','').lower()!='true': raise HTTPException(503,'Live email is disabled')
     b=str(business);d=str(draft_id)
     data=check_result(await m.rpc('email_send_claim',{'p_user':uid,'p_business':b,'p_draft':d}))
