@@ -6,9 +6,9 @@ import httpx
 from fastapi import APIRouter,Header,HTTPException
 from pydantic import BaseModel,ConfigDict,StrictBool,Field
 if __package__:
-    from . import gmail
+    from . import cron_worker, gmail
 else:
-    import gmail
+    import cron_worker, gmail
 router=APIRouter()
 
 def core():return gmail.core()
@@ -32,7 +32,10 @@ async def manage(b,auth,action,**kwargs):
 @router.get('/workspaces/{business}/activity')
 async def feed(business:UUID,authorization:Annotated[str|None,Header()]=None):
     m=core();uid=await m.user_id(authorization)
-    return checked(await m.rpc('notification_feed',{'p_user':uid,'p_business':str(business)}))
+    raw = await m.rpc('notification_feed',{'p_user':uid,'p_business':str(business)})
+    if isinstance(raw, dict) and raw.get('result') == 'ok':
+        raw = {**raw, 'execution_mode': 'scheduled' if cron_worker.scheduled_enabled() else 'continuous_worker'}
+    return checked(raw)
 @router.get('/workspaces/{business}/notifications')
 async def status(business:UUID,authorization:Annotated[str|None,Header()]=None):return await manage(business,authorization,'status')
 @router.put('/workspaces/{business}/notifications')

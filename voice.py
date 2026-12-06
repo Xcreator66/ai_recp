@@ -35,8 +35,13 @@ class Conversation(BaseModel):
 
 async def manage(b,action,auth,**kwargs):
     m=gmail.core(); uid=await m.user_id(auth)
-    result=email.check_result(await m.rpc('voice_manage',{'p_user':uid,'p_business':str(b),'p_action':action,**kwargs}))
-    return result
+    res = await m.rpc('voice_manage',{'p_user':uid,'p_business':str(b),'p_action':action,**kwargs})
+    if not isinstance(res, dict) or res.get('result') != 'ok':
+        code = res.get('result') if isinstance(res, dict) else 'error'
+        if code == 'forbidden':
+            raise HTTPException(403, 'Owner access is required to manage voice settings.')
+        raise HTTPException(409, 'Voice settings could not be updated. Check calling hours or phone format and try again.')
+    return res
 @router.get('/workspaces/{business}/voice')
 async def status(business:UUID,authorization:Annotated[str|None,Header()]=None):
     return gmail.no_cache({**await manage(business,'status',authorization)})
