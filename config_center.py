@@ -267,7 +267,56 @@ def _valid_marketing_accounts() -> bool:
         return False
 
 
-def provider_readiness(*, workspace_wa: dict[str, Any] | None = None, db_verified: bool = False) -> dict[str, dict[str, Any]]:
+def _wa_creds_configured() -> bool:
+    ver = os.getenv("WHATSAPP_GRAPH_VERSION", "").strip()
+    return bool(
+        _present("WHATSAPP_WEBHOOK_VERIFY_TOKEN")
+        and _present("WHATSAPP_APP_SECRET")
+        and re.fullmatch(r"v[1-9][0-9]*\.[0-9]+", ver)
+    )
+
+
+def _wa_connection_valid(workspace_wa: dict[str, Any] | None) -> tuple[bool, bool, str | None]:
+    """Return (valid, expired, reason_detail) for a workspace's stored WhatsApp verification."""
+    if not isinstance(workspace_wa, dict):
+        return False, False, None
+    if workspace_wa.get("status") != "connected":
+        return False, False, None
+    pid = str(workspace_wa.get("phone_number_id") or "").strip()
+    if not pid:
+        return False, False, "WhatsApp Phone Number ID is missing."
+    waba_id = str(workspace_wa.get("waba_id") or "").strip()
+    verified_waba = str(workspace_wa.get("verified_waba_id") or "").strip()
+    if not verified_waba or (waba_id and verified_waba != waba_id):
+        return False, False, "WhatsApp Business Account (WABA) verification is missing or mismatched."
+    cfg_rev = workspace_wa.get("config_revision")
+    ver_rev = workspace_wa.get("verified_revision")
+    if ver_rev is None or ver_rev != cfg_rev:
+        return False, False, "WhatsApp configuration changed after last verification; re-verify connection."
+    raw_ts = workspace_wa.get("last_verified_at")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False, True, "WhatsApp verification timestamp is missing; re-verify connection."
+    try:
+        verified_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if verified_dt.tzinfo is None:
+            verified_dt = verified_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False, True, "WhatsApp verification timestamp is invalid; re-verify connection."
+    try:
+        max_days = max(1, int(os.getenv("WHATSAPP_VERIFICATION_MAX_AGE_DAYS", "90").strip() or "90"))
+    except ValueError:
+        max_days = 90
+    if datetime.now(timezone.utc) - verified_dt > timedelta(days=max_days):
+        return False, True, f"WhatsApp verification is older than {max_days} days; reauthorization required."
+    return True, False, None
+
+
+def provider_readiness(
+    *,
+    workspace_wa: dict[str, Any] | None = None,
+    wa_auth: dict[str, Any] | None = None,
+    db_verified: bool = False,
+) -> dict[str, dict[str, Any]]:
     """Accurate 6-state readiness taxonomy (missing_config, config_present, locally_validated, provider_verified, external_approval_pending, operational)."""
     if __package__:
         from . import billing, cron_worker, standard_email, telephony
@@ -332,13 +381,24 @@ def provider_readiness(*, workspace_wa: dict[str, Any] | None = None, db_verifie
         mkt_label = "Marketing accounts not configured"
 
     wa_any = _present("WHATSAPP_WEBHOOK_VERIFY_TOKEN") or _present("WHATSAPP_APP_SECRET") or _present("WHATSAPP_ACCESS_TOKEN") or _present("WHATSAPP_TENANT_TOKENS_JSON")
-    wa_creds = _present("WHATSAPP_WEBHOOK_VERIFY_TOKEN") and _present("WHATSAPP_APP_SECRET") and _present("WHATSAPP_GRAPH_VERSION")
-    if isinstance(workspace_wa, dict) and workspace_wa.get("status") == "connected" and workspace_wa.get("last_verified_at") and workspace_wa.get("verified_waba_id") and wa_creds:
+    wa_creds = _wa_creds_configured()
+    wa_conn_ok, wa_expired, _ = _wa_connection_valid(workspace_wa)
+    wa_token_ok = True if wa_auth is None else (bool(wa_auth.get("token_available")) and not bool(wa_auth.get("claimed_by_other")))
+    if wa_conn_ok and wa_creds and wa_token_ok:
         wa_state = "provider_verified"
-        wa_label = "Meta Graph API WABA & phone membership verified for this workspace (Meta Business & template approvals governed externally)"
+        wa_label = "Meta Graph API WABA & tenant authorization verified for this workspace (Meta template & dispatch controls evaluated separately)"
+    elif wa_auth is not None and wa_auth.get("claimed_by_other"):
+        wa_state = "external_approval_pending"
+        wa_label = "Configured Phone Number ID is not authorized for this workspace"
+    elif isinstance(workspace_wa, dict) and workspace_wa.get("status") == "connected" and not wa_token_ok:
+        wa_state = "external_approval_pending"
+        wa_label = "Tenant-authorized WhatsApp provider credential missing for this workspace"
+    elif isinstance(workspace_wa, dict) and workspace_wa.get("status") == "connected" and wa_expired:
+        wa_state = "external_approval_pending"
+        wa_label = "WhatsApp verification expired; re-verify connection"
     elif wa_creds:
         wa_state = "external_approval_pending"
-        wa_label = "Platform webhook configured; workspace Meta verification & Business approval pending"
+        wa_label = "Platform webhook configured; workspace Meta verification & template approval pending"
     elif wa_any:
         wa_state = "config_present"
         wa_label = "Incomplete WhatsApp webhook/app configuration"
@@ -574,7 +634,12 @@ async def workspace_capabilities(business: UUID, authorization: Auth = None):
     if not isinstance(summary, dict) or summary.get("result") == "forbidden":
         raise HTTPException(403, "Owner access required")
     wa = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
-    cfg = await effective_config()
+    wa_auth = (
+        await whatsapp_service.authorize_tenant_phone(m, str(business), str(wa.get("phone_number_id")))
+        if isinstance(wa, dict) and wa.get("phone_number_id")
+        else None
+    )
+    cfg = await effective_config(strict=True)
     rates = dict(summary.get("rates") or {})
     rates.setdefault("call_minute_paise", cfg["call_minute_paise"])
     rates.setdefault("email_paise", cfg["email_paise"])
@@ -605,7 +670,11 @@ async def workspace_capabilities(business: UUID, authorization: Auth = None):
             "third_line": "configurable_followups",
             "orchestrator_mode": "unified",
         },
-        "providers": provider_readiness(workspace_wa=wa if isinstance(wa, dict) else None, db_verified=True),
+        "providers": provider_readiness(
+            workspace_wa=wa if isinstance(wa, dict) else None,
+            wa_auth=wa_auth,
+            db_verified=bool(cfg.get("config_available", True)),
+        ),
         "workspace_whatsapp": wa if isinstance(wa, dict) else {"status": "not_connected"},
         "pricing": {
             "platform_paise": 75000,
@@ -625,168 +694,477 @@ async def _safe_rpc(m, name: str, params: dict[str, Any]) -> dict[str, Any] | No
         return None
 
 
-def _classify_worker_execution(health: dict[str, Any] | None) -> dict[str, Any]:
-    worker = health.get("worker") if isinstance(health, dict) and isinstance(health.get("worker"), dict) else None
-    if not worker or not worker.get("last_tick"):
-        return {
-            "execution_mode": "continuous_worker",
-            "state": "unavailable",
-            "badge": "No heartbeat",
-            "detail": "Continuous background worker heartbeat has not been recorded yet.",
-            "last_tick_at": None,
-            "last_completed_at": None,
-            "last_http_status": None,
-            "pending_jobs": 0,
-            "execution_delay_seconds": None,
-        }
+def _rest_configured(m) -> tuple[str, str] | None:
+    cfg_fn = getattr(m, "config", None)
+    if not callable(cfg_fn):
+        return None
     try:
-        tick_ms = datetime.fromisoformat(str(worker["last_tick"]).replace("Z", "+00:00")).timestamp() * 1000
-    except ValueError:
-        tick_ms = 0
-    fresh = (time.time() * 1000 - tick_ms) < 180000
+        url, _, service, _ = cfg_fn()
+    except Exception:
+        return None
+    u = str(url or "").strip().rstrip("/")
+    s = str(service or "").strip()
+    if not u or not s or not (u.startswith("https://") or u.startswith("http://")):
+        return None
+    return u, s
+
+
+def _parse_content_range_total(value: str | None) -> int | None:
+    if not value or "/" not in value:
+        return None
+    tail = value.rsplit("/", 1)[-1].strip()
+    return int(tail) if tail.isdigit() else None
+
+
+async def _rest_get(m, table: str, params: dict[str, str]) -> list[dict[str, Any]] | None:
+    cfg = _rest_configured(m)
+    if not cfg:
+        return None
+    url, service = cfg
+    try:
+        async with httpx.AsyncClient(timeout=6) as client:
+            resp = await client.get(
+                f"{url}/rest/v1/{table}",
+                headers={"apikey": service, "Authorization": f"Bearer {service}"},
+                params=params,
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            return data if isinstance(data, list) else None
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return None
+
+
+async def _rest_count(m, table: str, params: dict[str, str]) -> int | None:
+    cfg = _rest_configured(m)
+    if not cfg:
+        return None
+    url, service = cfg
+    try:
+        async with httpx.AsyncClient(timeout=6) as client:
+            resp = await client.get(
+                f"{url}/rest/v1/{table}",
+                headers={
+                    "apikey": service,
+                    "Authorization": f"Bearer {service}",
+                    "Prefer": "count=exact",
+                    "Range": "0-0",
+                },
+                params=params,
+            )
+            if resp.status_code not in (200, 206):
+                return None
+            return _parse_content_range_total(resp.headers.get("content-range"))
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return None
+
+
+async def _platform_control_paused(m) -> bool | None:
+    rows = await _rest_get(m, "platform_control", {"select": "paused", "id": "eq.true", "limit": "1"})
+    if rows is None:
+        return None
+    if not rows:
+        return None
+    return bool(rows[0].get("paused"))
+
+
+async def _workspace_business_record(m, business_id: str) -> dict[str, Any] | None:
+    rows = await _rest_get(
+        m,
+        "businesses",
+        {"select": "id,automation_on,admin_suspended,retained_workspace", "id": f"eq.{business_id}", "limit": "1"},
+    )
+    if not rows:
+        return None
+    return rows[0] if isinstance(rows[0], dict) else None
+
+
+async def _workspace_knowledge_present(m, business_id: str) -> bool | None:
+    rows = await _rest_get(
+        m,
+        "knowledge_entries",
+        {"select": "id,content", "business_id": f"eq.{business_id}", "limit": "10"},
+    )
+    if rows is None:
+        return None
+    return any(bool(str(r.get("content") or "").strip()) for r in rows if isinstance(r, dict))
+
+
+async def _tenant_pending_jobs(m, business_id: str) -> int | None:
+    """Count pending queued/in-flight work strictly for one workspace; return None if unavailable."""
+    followup_cnt, mkt_cnt, calls_cnt, orders_cnt = await asyncio.gather(
+        _rest_count(
+            m,
+            "rc7_followup_jobs",
+            {"select": "id", "business_id": f"eq.{business_id}", "status": "in.(scheduled,claimed,dispatching)"},
+        ),
+        _rest_count(
+            m,
+            "marketing_jobs",
+            {
+                "select": "id,marketing_campaigns!inner(id)",
+                "business_id": f"eq.{business_id}",
+                "state": "eq.scheduled",
+                "marketing_campaigns.cancelled": "is.false",
+                "marketing_campaigns.rc7_approval_hash": "not.is.null",
+            },
+        ),
+        _rest_count(
+            m,
+            "calls",
+            {"select": "id", "business_id": f"eq.{business_id}", "status": "in.(held,dialing,in-progress)"},
+        ),
+        _rest_count(
+            m,
+            "billing_orders",
+            {"select": "id", "business_id": f"eq.{business_id}", "status": "in.(reserved,ready)"},
+        ),
+    )
+    parts = (followup_cnt, mkt_cnt, calls_cnt, orders_cnt)
+    if any(p is None for p in parts):
+        return None
+    return sum(int(p) for p in parts if p is not None)
+
+
+async def _tenant_wa_template_evidence(m, business_id: str, wa: dict[str, Any] | None) -> dict[str, Any]:
+    rows = await _rest_get(
+        m,
+        "rc7_whatsapp_templates",
+        {"select": "id,purpose,approved,approval_source,meta_status", "business_id": f"eq.{business_id}"},
+    )
+    if rows is not None:
+        approved = [
+            r
+            for r in rows
+            if isinstance(r, dict)
+            and r.get("approved") is True
+            and str(r.get("meta_status") or "").upper() == "APPROVED"
+            and r.get("purpose") in ("service", "utility")
+            and r.get("approval_source") in ("meta_graph_verified", "admin_provisioned")
+        ]
+        return {"available": True, "approved_count": len(approved)}
+    if isinstance(wa, dict) and "approved_templates_count" in wa:
+        raw = wa.get("approved_templates_count")
+        if raw is None:
+            return {"available": False, "approved_count": None}
+        try:
+            return {"available": True, "approved_count": max(0, int(raw))}
+        except (TypeError, ValueError):
+            return {"available": False, "approved_count": None}
+    return {"available": False, "approved_count": None}
+
+
+async def _tenant_push_state(m, business_id: str) -> dict[str, Any]:
+    settings_rows, active_devices, verified_deliveries = await asyncio.gather(
+        _rest_get(
+            m,
+            "notification_settings",
+            {"select": "push_enabled,daily_enabled", "business_id": f"eq.{business_id}", "limit": "1"},
+        ),
+        _rest_count(
+            m,
+            "notification_devices",
+            {"select": "id", "business_id": f"eq.{business_id}", "active": "is.true"},
+        ),
+        _rest_count(
+            m,
+            "notification_deliveries",
+            {
+                "select": "event_id,notification_devices!inner(business_id)",
+                "notification_devices.business_id": f"eq.{business_id}",
+                "status": "eq.accepted",
+            },
+        ),
+    )
+    if settings_rows is None or active_devices is None:
+        return {"available": False, "push_enabled": None, "active_devices": None, "verified_deliveries": verified_deliveries}
+    push_on = bool(settings_rows[0].get("push_enabled")) if settings_rows and isinstance(settings_rows[0], dict) else False
     return {
-        "execution_mode": "continuous_worker",
-        "state": "operational" if fresh else "delayed",
-        "badge": "Healthy" if fresh else "Heartbeat stale",
-        "detail": "Continuous worker heartbeat is active." if fresh else "Continuous worker heartbeat is older than 3 minutes.",
-        "last_tick_at": worker.get("last_tick"),
-        "last_completed_at": worker.get("last_tick"),
-        "last_http_status": None,
-        "pending_jobs": 0,
-        "execution_delay_seconds": None,
+        "available": True,
+        "push_enabled": push_on,
+        "active_devices": active_devices,
+        "verified_deliveries": verified_deliveries,
     }
 
 
-def _classify_scheduled_execution(snap: dict[str, Any] | None) -> dict[str, Any]:
+def _classify_worker_execution(
+    health: dict[str, Any] | None,
+    *,
+    worker_snap: dict[str, Any] | None = None,
+    maintenance_mode: bool = False,
+    platform_paused: bool = False,
+    config_available: bool = True,
+    pending_jobs: int | None = None,
+) -> dict[str, Any]:
+    """Return sanitized continuous-worker availability without exposing global timestamps or platform job counts."""
+    base = {
+        "execution_mode": "continuous_worker",
+        "last_tick_at": None,
+        "last_completed_at": None,
+        "last_http_status": None,
+        "pending_jobs": pending_jobs,
+        "execution_delay_seconds": None,
+    }
+    if maintenance_mode or not config_available:
+        return {
+            **base,
+            "state": "maintenance" if maintenance_mode else "unavailable",
+            "badge": "Maintenance" if maintenance_mode else "Unavailable",
+            "detail": "Platform is in maintenance mode; background execution is paused." if maintenance_mode else "Runtime configuration could not be verified.",
+            "platform_execution_available": False,
+        }
+    if platform_paused:
+        return {
+            **base,
+            "state": "paused",
+            "badge": "Paused",
+            "detail": "Platform control has paused background execution.",
+            "platform_execution_available": False,
+        }
+
+    worker = health.get("worker") if isinstance(health, dict) and isinstance(health.get("worker"), dict) else None
+    fresh: bool | None = None
+    if worker and worker.get("last_tick"):
+        try:
+            tick_ms = datetime.fromisoformat(str(worker["last_tick"]).replace("Z", "+00:00")).timestamp() * 1000
+            fresh = (time.time() * 1000 - tick_ms) < 180000
+        except ValueError:
+            fresh = False
+    elif isinstance(worker_snap, dict) and "age_seconds" in worker_snap:
+        age = worker_snap.get("age_seconds")
+        lease_valid = bool(worker_snap.get("lease_valid", True))
+        if isinstance(age, (int, float)):
+            fresh = lease_valid and age < 180
+
+    if fresh is None:
+        return {
+            **base,
+            "state": "unavailable",
+            "badge": "Unavailable",
+            "detail": "Continuous background worker availability cannot be verified right now.",
+            "platform_execution_available": False,
+        }
+    return {
+        **base,
+        "state": "operational" if fresh else "delayed",
+        "badge": "Healthy" if fresh else "Heartbeat stale",
+        "detail": "Continuous background worker is active." if fresh else "Continuous background worker heartbeat is stale.",
+        "platform_execution_available": bool(fresh),
+    }
+
+
+def _classify_scheduled_execution(
+    snap: dict[str, Any] | None,
+    *,
+    maintenance_mode: bool = False,
+    platform_paused: bool = False,
+    config_available: bool = True,
+    pending_jobs: int | None = None,
+) -> dict[str, Any]:
+    """Return sanitized scheduled-execution availability without leaking cross-tenant job counts or global timestamps."""
     if __package__:
         from . import cron_worker, operations
     else:
         import cron_worker, operations
 
-    if not isinstance(snap, dict) or snap.get("result") != "ok":
-        st = "unavailable" if cron_worker.scheduled_enabled() else "disabled"
+    sched_flag = cron_worker.scheduled_enabled()
+    base = {
+        "execution_mode": "scheduled" if sched_flag else "disabled",
+        "last_tick_at": None,
+        "last_completed_at": None,
+        "last_http_status": None,
+        "pending_jobs": pending_jobs,
+        "execution_delay_seconds": None,
+    }
+    if not config_available:
         return {
-            "execution_mode": "scheduled" if cron_worker.scheduled_enabled() else "disabled",
-            "state": st,
-            "badge": f"Scheduled · {st.capitalize()}",
-            "detail": "Scheduled execution telemetry is currently unavailable." if st == "unavailable" else "Scheduled execution is disabled on the backend.",
-            "last_tick_at": None,
-            "last_completed_at": None,
-            "last_http_status": None,
-            "pending_jobs": 0,
-            "execution_delay_seconds": None,
+            **base,
+            "state": "unavailable",
+            "badge": "Scheduled · Unavailable",
+            "detail": "Platform runtime configuration is unavailable.",
+            "platform_execution_available": False,
+        }
+    if maintenance_mode:
+        return {
+            **base,
+            "state": "maintenance",
+            "badge": "Scheduled · Paused",
+            "detail": "Platform is in maintenance mode; scheduled outreach is paused.",
+            "platform_execution_available": False,
+        }
+    if platform_paused:
+        return {
+            **base,
+            "state": "paused",
+            "badge": "Scheduled · Paused",
+            "detail": "Platform control has paused scheduled execution.",
+            "platform_execution_available": False,
         }
 
-    mode, state, _, report = operations.classify_execution(snap)
+    if not sched_flag:
+        return {
+            **base,
+            "state": "disabled",
+            "badge": "Scheduled · Disabled",
+            "detail": "Scheduled execution is disabled on the backend.",
+            "platform_execution_available": False,
+        }
+
+    if not isinstance(snap, dict) or snap.get("result") != "ok":
+        return {
+            **base,
+            "state": "unavailable",
+            "badge": "Scheduled · Unavailable",
+            "detail": "Scheduled execution availability cannot be verified right now.",
+            "platform_execution_available": False,
+        }
+
+    mode, state, _, _ = operations.classify_execution(snap)
     effective_mode = "scheduled" if mode in ("scheduled", "unavailable", "disabled") else mode
     labels = {
-        "operational": ("Scheduled · Operational", "Supabase scheduled execution is active and completing queued work."),
-        "idle": ("Scheduled · Idle", "Supabase scheduled execution is ready; no overdue work is waiting."),
+        "operational": ("Scheduled · Operational", "Platform scheduled execution is active."),
+        "idle": ("Scheduled · Idle", "Platform scheduled execution is active and ready; no overdue work is waiting."),
         "paused": ("Scheduled · Paused", "Platform control has paused scheduled execution."),
         "maintenance": ("Scheduled · Paused", "Platform is in maintenance mode; scheduled outreach is paused."),
         "disabled": ("Scheduled · Disabled", "Scheduled execution is currently disabled."),
-        "delayed": ("Scheduled · Delayed", "Scheduled execution or due-work processing is behind schedule."),
-        "degraded": ("Scheduled · Degraded", "Scheduled execution reported an HTTP or task timeout error; check operational logs."),
-        "unavailable": ("Scheduled · Unavailable", "Supabase cron jobs are not installed or unreachable."),
+        "delayed": ("Scheduled · Delayed", "Scheduled execution is currently delayed."),
+        "degraded": ("Scheduled · Degraded", "Scheduled execution reported an operational issue."),
+        "unavailable": ("Scheduled · Unavailable", "Scheduled execution engine is currently unavailable."),
     }
     badge, detail = labels.get(state, (f"Scheduled · {state}", "Scheduled execution status updated."))
     return {
+        **base,
         "execution_mode": effective_mode,
         "state": state,
         "badge": badge,
         "detail": detail,
-        "last_tick_at": report.get("last_cron_tick_at"),
-        "last_completed_at": report.get("last_completed_execution"),
-        "last_http_status": report.get("last_http_status"),
-        "pending_jobs": report.get("pending_job_count") or 0,
-        "execution_delay_seconds": report.get("execution_delay_seconds"),
+        "platform_execution_available": state in ("operational", "idle"),
     }
 
 
-@router.get("/workspaces/{business}/readiness")
-async def workspace_readiness(business: UUID, authorization: Auth = None):
-    """Single authoritative operational health + per-workspace integration readiness endpoint."""
+def _evaluate_whatsapp_readiness(
+    *,
+    wa: dict[str, Any] | None,
+    wa_auth: dict[str, Any] | None,
+    wa_templates: dict[str, Any],
+    execution_available: bool,
+    maint: bool,
+    config_available: bool,
+    platform_paused: bool,
+    admin_blocked: bool,
+    billing_eligible: bool,
+    auto_on: bool | None,
+) -> dict[str, Any]:
+    """Compute canonical WhatsApp integration readiness separating config, tenant auth, Meta verification/templates, and dispatch permission."""
+    creds_ok = _wa_creds_configured()
+    pid = str(wa.get("phone_number_id") or "").strip() if isinstance(wa, dict) else ""
+    wa_st = str(wa.get("status") or "not_connected") if isinstance(wa, dict) else "not_connected"
+    linked = bool(wa_st != "not_connected" and pid)
+    claimed_by_other = bool(wa_auth and wa_auth.get("claimed_by_other"))
+    authorized = bool(linked and wa_auth and wa_auth.get("token_available") and not claimed_by_other)
+    wa_conn_ok, wa_expired, wa_conn_reason = _wa_connection_valid(wa)
+    verified = bool(wa_conn_ok and authorized and creds_ok)
+    tmpl_available = bool(wa_templates.get("available"))
+    tmpl_ok = bool(tmpl_available and (wa_templates.get("approved_count") or 0) > 0)
+    usage_guard_ok = _flag("ENABLE_USAGE_GUARD")
+    available = bool(creds_ok and authorized and execution_available and not maint and config_available and not platform_paused and not admin_blocked)
+    dispatch_ok = bool(usage_guard_ok and billing_eligible and (auto_on is not False) and available)
+    operational = bool(linked and authorized and verified and tmpl_ok and dispatch_ok)
+
+    base = {
+        "linked": linked,
+        "configured": bool(linked and creds_ok),
+        "authorized": authorized,
+        "verified": verified,
+        "available": available,
+        "operational": operational,
+        "meta_templates_approved": tmpl_ok if tmpl_available else None,
+        "status": wa_st,
+    }
+
+    if not isinstance(wa, dict) or wa.get("result") != "ok":
+        return {**base, "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure", "detail": "WhatsApp workspace configuration is temporarily unavailable."}
+    if not creds_ok:
+        return {**base, "state": "disabled", "badge": "Disabled", "reason_category": "missing_credentials", "detail": "WhatsApp Business Cloud API webhook, app secret, or Graph API version credentials are not configured."}
+    if not linked:
+        return {**base, "state": "action_required", "badge": "Not connected", "reason_category": "action_required", "detail": "Save your WhatsApp Business number and Phone Number ID in Connected services."}
+    if claimed_by_other:
+        return {**base, "state": "reauth_required", "badge": "Unauthorized", "reason_category": "action_required", "detail": "Configured Phone Number ID is already bound to another workspace and cannot be used here."}
+    if wa_st == "reauth_required" or wa_expired:
+        return {**base, "state": "reauth_required", "badge": "Reauth required", "reason_category": "action_required", "detail": wa_conn_reason or "WhatsApp authorization expired. Open WhatsApp settings to verify again."}
+    if not authorized:
+        if wa_auth is None:
+            return {**base, "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure", "detail": "Unable to verify tenant-specific WhatsApp authorization right now."}
+        return {**base, "state": "reauth_required", "badge": "Reauth required", "reason_category": "missing_credentials", "detail": "No tenant-authorized WhatsApp access token or active provisioning binding exists for this workspace."}
+    if wa_st == "pending_approval" or not wa_conn_ok:
+        return {
+            **base,
+            "state": "approval_pending" if wa_st == "pending_approval" else "linked",
+            "badge": "Approval pending" if wa_st == "pending_approval" else "Verify needed",
+            "reason_category": "pending_approval",
+            "detail": wa_conn_reason or "WhatsApp identifiers saved and authorized; tap Verify connection to confirm WABA with Meta Graph API.",
+        }
+    if not tmpl_available:
+        return {**base, "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure", "detail": "WhatsApp number is verified, but approved Meta template availability could not be checked."}
+    if not tmpl_ok:
+        return {**base, "state": "approval_pending", "badge": "Approval pending", "reason_category": "pending_approval", "detail": "WhatsApp Business number verified, but an approved Meta service or utility template is required before messaging."}
+    if maint or not config_available:
+        return {**base, "state": "paused", "badge": "Paused", "reason_category": "unavailable_infrastructure", "detail": "WhatsApp is verified, but platform maintenance mode is active."}
+    if platform_paused or admin_blocked:
+        return {**base, "state": "paused", "badge": "Paused", "reason_category": "unavailable_infrastructure", "detail": "WhatsApp is verified, but platform or workspace outreach is paused."}
+    if not usage_guard_ok:
+        return {**base, "state": "paused", "badge": "Paused", "reason_category": "pending_approval", "detail": "WhatsApp is verified and templates are approved, while metered dispatch guard is disabled on the server."}
+    if not billing_eligible:
+        return {**base, "state": "paused", "badge": "Billing required", "reason_category": "action_required", "detail": "WhatsApp is verified and templates are approved, but an active or complimentary subscription is required for dispatch."}
+    if auto_on is False:
+        return {**base, "state": "paused", "badge": "Paused", "reason_category": "ready", "detail": "WhatsApp is verified and approved, while workspace automation is paused."}
+    if not execution_available:
+        return {**base, "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure", "detail": "WhatsApp is verified, but platform execution engine is currently unavailable."}
+    return {**base, "state": "operational", "badge": "Operational", "reason_category": "ready", "detail": f"{wa.get('display_number') or 'WhatsApp Business number'} verified, authorized, and operational."}
+
+
+def _compute_workspace_readiness(
+    *,
+    cfg: dict[str, Any],
+    execution: dict[str, Any],
+    providers: dict[str, dict[str, Any]],
+    health: dict[str, Any],
+    mailbox: dict[str, Any] | None,
+    mon: dict[str, Any] | None,
+    web_hook: dict[str, Any] | None,
+    web_pub: dict[str, Any] | None,
+    wa: dict[str, Any] | None,
+    wa_auth: dict[str, Any] | None,
+    wa_templates: dict[str, Any],
+    summary: dict[str, Any] | None,
+    verify_data: dict[str, Any] | None,
+    push_state: dict[str, Any],
+    platform_paused: bool,
+    biz_rec: dict[str, Any] | None,
+    knowledge_ok: bool | None,
+) -> dict[str, Any]:
+    """Build single authoritative per-workspace readiness payload from preloaded tenant + platform state."""
     if __package__:
         from . import automation, billing, cron_worker, email_health as eh, notifications, telephony
     else:
         import automation, billing, cron_worker, email_health as eh, notifications, telephony
 
-    m = gmail.core()
-    uid = await m.user_id(authorization)
-    b = str(business)
-    feed = await _safe_rpc(m, "notification_feed", {"p_user": uid, "p_business": b})
-    if not isinstance(feed, dict) or feed.get("result") != "ok":
-        raise HTTPException(403, "Workspace access required")
-
-    is_owner = isinstance(feed.get("health"), dict)
-    health = feed.get("health") if is_owner else {}
-    cfg = await effective_config()
-    sched_enabled = cron_worker.scheduled_enabled()
-
-    if not is_owner:
-        execution = (
-            _classify_scheduled_execution(await _safe_rpc(m, "rc7_cron_monitoring_snapshot", {}))
-            if sched_enabled
-            else _classify_worker_execution(None)
-        )
-        return gmail.no_cache({
-            "result": "ok",
-            "owner": False,
-            "maintenance_mode": bool(cfg.get("maintenance_mode")),
-            "execution": execution,
-            "integrations": {},
-            "onboarding": None,
-        })
-
-    mailbox_task = _safe_rpc(m, "gmail_manage", {"p_user": uid, "p_business": b, "p_action": "status"})
-    monitor_task = _safe_rpc(m, "email_monitor_status", {"p_user": uid, "p_business": b})
-    web_hook_task = _safe_rpc(m, "website_manage", {"p_user": uid, "p_business": b, "p_action": "status"})
-    web_pub_task = _safe_rpc(m, "public_site_manage", {"p_user": uid, "p_business": b, "p_action": "status", "p_config": {}})
-    wa_task = _safe_rpc(m, "rc7_whatsapp_status", {"p_user": uid, "p_business": b})
-    summary_task = _safe_rpc(m, "commercial_summary", {"p_user": uid, "p_business": b})
-    verify_task = _safe_rpc(m, "customer_case_list", {"p_user": uid, "p_business": b, "p_kind": "verification"})
-    cron_task = _safe_rpc(m, "rc7_cron_monitoring_snapshot", {}) if sched_enabled else asyncio.sleep(0, result=None)
-
-    mailbox, mon, web_hook, web_pub, wa, summary, verify_data, cron_snap = await asyncio.gather(
-        mailbox_task, monitor_task, web_hook_task, web_pub_task, wa_task, summary_task, verify_task, cron_task
-    )
-
-    execution = _classify_scheduled_execution(cron_snap) if sched_enabled else _classify_worker_execution(health)
-    providers = provider_readiness(workspace_wa=wa if isinstance(wa, dict) else None, db_verified=bool(cfg.get("config_available")))
-
-    # --- Authoritative Automation Status ---
-    auto_on = bool(health.get("automation_enabled"))
-    auto_ready = bool(health.get("automation_ready"))
-    if cfg.get("maintenance_mode"):
-        auto_entry = {
-            "state": "disabled", "badge": "Maintenance", "reason_category": "unavailable_infrastructure",
-            "linked": auto_on, "verified": auto_ready, "operational": False,
-            "detail": "Platform is in maintenance mode; scheduled outreach is temporarily paused.",
-        }
-    elif auto_on and auto_ready:
-        auto_entry = {
-            "state": "operational", "badge": "Operational", "reason_category": "ready",
-            "linked": True, "verified": True, "operational": True,
-            "detail": "Autonomous engagement is active within your spending limits and calling hours.",
-        }
-    elif auto_on and not auto_ready:
-        auto_entry = {
-            "state": "action_required", "badge": "Action required", "reason_category": "action_required",
-            "linked": True, "verified": False, "operational": False,
-            "detail": "Add business knowledge and confirm an email or calling channel so replies can run.",
-        }
-    elif auto_ready:
-        auto_entry = {
-            "state": "disabled", "badge": "Paused", "reason_category": "ready",
-            "linked": True, "verified": True, "operational": False,
-            "detail": "Setup is ready; workspace engagement is currently paused.",
-        }
+    config_available = bool(cfg.get("config_available", True))
+    maint = bool(cfg.get("maintenance_mode")) or (not config_available)
+    execution_available = bool(execution.get("platform_execution_available"))
+    admin_blocked = bool(biz_rec and (biz_rec.get("admin_suspended") or biz_rec.get("retained_workspace")))
+    if "automation_enabled" in health:
+        auto_on = bool(health.get("automation_enabled"))
+    elif biz_rec and "automation_on" in biz_rec:
+        auto_on = bool(biz_rec.get("automation_on"))
     else:
-        auto_entry = {
-            "state": "action_required", "badge": "Setup needed", "reason_category": "action_required",
-            "linked": False, "verified": False, "operational": False,
-            "detail": "Complete business knowledge and verify a mailbox before activating automation.",
-        }
+        auto_on = False
+
+    summary_ok = isinstance(summary, dict) and summary.get("result") == "ok" and bool(summary.get("status"))
+    sub_status = str(summary["status"]) if summary_ok else None
+    billing_eligible = bool(summary_ok and sub_status in ("active", "complimentary"))
+    usage_guard_ok = _flag("ENABLE_USAGE_GUARD")
 
     # --- Authoritative Email Status ---
     mb = mailbox if isinstance(mailbox, dict) and mailbox.get("result") == "ok" else {}
@@ -796,69 +1174,91 @@ async def workspace_readiness(business: UUID, authorization: Auth = None):
     mb_email = mb.get("email")
     mb_confirmed = bool(mb.get("confirmed"))
     mb_pending = bool(mb.get("pending"))
-    auto_live = automation.live_auto()
+    mb_provider = str(mb.get("provider") or "").strip().lower()
+    if mb_provider in ("microsoft", "outlook"):
+        provider_auto_ok = automation.live_auto() and _flag("ENABLE_MICROSOFT_EMAIL") and _flag("ENABLE_MICROSOFT_AUTO_EMAIL") and _present("MICROSOFT_CLIENT_ID") and _present("MICROSOFT_CLIENT_SECRET")
+    elif mb_provider in ("standard", "imap", "smtp", "imap_smtp"):
+        provider_auto_ok = automation.live_auto() and _flag("ENABLE_STANDARD_EMAIL") and _flag("ENABLE_STANDARD_AUTO_EMAIL") and (not cron_worker.render_free_hosting())
+    else:
+        provider_auto_ok = automation.live_auto()
+
     any_email_server = bool(
         providers["email_gmail"]["state"] != "missing_config"
-        or (_present("MICROSOFT_CLIENT_ID") and _present("MICROSOFT_CLIENT_SECRET") and os.getenv("ENABLE_MICROSOFT_EMAIL", "").lower() == "true")
+        or (_present("MICROSOFT_CLIENT_ID") and _present("MICROSOFT_CLIENT_SECRET") and _flag("ENABLE_MICROSOFT_EMAIL"))
         or providers["email_imap_smtp"]["state"] == "locally_validated"
     )
+    email_verified = bool(mb_email and mb_confirmed and mon_health == "healthy")
+    email_authorized = bool(email_verified and not admin_blocked)
+    email_available = bool(any_email_server and provider_auto_ok and usage_guard_ok and execution_available and not maint and not platform_paused and not admin_blocked)
+    email_operational = bool(email_verified and email_authorized and email_available and billing_eligible and auto_on)
+
     if not mb_email and not mb_pending:
         if not any_email_server:
             email_entry = {
                 "state": "disabled", "badge": "Disabled", "reason_category": "missing_credentials",
-                "linked": False, "verified": False, "operational": False, "email": None,
-                "last_sync_at": None, "checked_at": None,
+                "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+                "email": None, "last_sync_at": None, "checked_at": None,
                 "detail": "Email OAuth provider credentials are not configured on the server yet.",
             }
         else:
             email_entry = {
                 "state": "action_required", "badge": "Not connected", "reason_category": "action_required",
-                "linked": False, "verified": False, "operational": False, "email": None,
-                "last_sync_at": None, "checked_at": None,
+                "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+                "email": None, "last_sync_at": None, "checked_at": None,
                 "detail": "Connect Gmail, Outlook, or business mail to sync replies and follow up.",
             }
     elif mb_pending and not mb_email:
         email_entry = {
             "state": "action_required", "badge": "Action required", "reason_category": "action_required",
-            "linked": False, "verified": False, "operational": False, "email": None,
-            "last_sync_at": None, "checked_at": None,
+            "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+            "email": None, "last_sync_at": None, "checked_at": None,
             "detail": "Finish signing in with your email provider in the browser, then tap Refresh connection.",
         }
     elif mb_email and not mb_confirmed:
         email_entry = {
             "state": "linked", "badge": "Action required", "reason_category": "action_required",
-            "linked": False, "verified": False, "operational": False, "email": mb_email,
-            "last_sync_at": mb.get("last_sync_at"), "checked_at": None,
+            "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+            "email": mb_email, "last_sync_at": mb.get("last_sync_at"), "checked_at": None,
             "detail": f"Mailbox {mb_email} signed in. Confirm it in Email settings to finish linking.",
         }
     elif mon_health == "attention":
         reason_msg = eh.MESSAGES.get(mon_reason, "Mailbox authorization needs attention.")
         email_entry = {
-            "state": "action_required", "badge": "Action required", "reason_category": "action_required",
-            "linked": True, "verified": False, "operational": False, "email": mb_email,
-            "last_sync_at": mb.get("last_sync_at"), "checked_at": mon.get("checked_at"),
+            "state": "reauth_required", "badge": "Action required", "reason_category": "action_required",
+            "linked": True, "configured": any_email_server, "authorized": False, "verified": False, "available": False, "operational": False,
+            "email": mb_email, "last_sync_at": mb.get("last_sync_at"), "checked_at": mon.get("checked_at"),
             "detail": reason_msg,
         }
     elif mon_health == "healthy":
-        if auto_live:
-            email_entry = {
-                "state": "operational", "badge": "Operational", "reason_category": "ready",
-                "linked": True, "verified": True, "operational": True, "email": mb_email,
-                "last_sync_at": mb.get("last_sync_at"), "checked_at": mon.get("checked_at"),
-                "detail": f"{mb_email} linked, verified, and ready for email sync and replies.",
-            }
+        if maint or platform_paused or admin_blocked:
+            email_state, email_badge, email_cat = "paused", "Paused", "unavailable_infrastructure"
+            email_detail = f"{mb_email} access is verified, while platform or workspace email dispatch is paused."
+        elif not execution_available:
+            email_state, email_badge, email_cat = "unavailable", "Unavailable", "unavailable_infrastructure"
+            email_detail = f"{mb_email} access is verified, while the execution engine is currently unavailable."
+        elif not (provider_auto_ok and usage_guard_ok):
+            email_state, email_badge, email_cat = "verified", "Verified", "pending_approval"
+            email_detail = f"{mb_email} access is verified. Automatic outbound email sending is disabled in server rollout controls."
+        elif not billing_eligible:
+            email_state, email_badge, email_cat = "paused", "Billing required", "action_required"
+            email_detail = f"{mb_email} access is verified. Activate an active or complimentary subscription for autonomous email replies."
+        elif not auto_on:
+            email_state, email_badge, email_cat = "paused", "Paused", "ready"
+            email_detail = f"{mb_email} access is verified, while workspace automation is paused."
         else:
-            email_entry = {
-                "state": "verified", "badge": "Verified", "reason_category": "pending_approval",
-                "linked": True, "verified": True, "operational": False, "email": mb_email,
-                "last_sync_at": mb.get("last_sync_at"), "checked_at": mon.get("checked_at"),
-                "detail": f"{mb_email} access is verified. Automatic outbound email sending is disabled in server rollout controls.",
-            }
+            email_state, email_badge, email_cat = "operational", "Operational", "ready"
+            email_detail = f"{mb_email} linked, verified, and operational for autonomous replies."
+        email_entry = {
+            "state": email_state, "badge": email_badge, "reason_category": email_cat,
+            "linked": True, "configured": any_email_server, "authorized": email_authorized, "verified": True, "available": email_available, "operational": email_operational,
+            "email": mb_email, "last_sync_at": mb.get("last_sync_at"), "checked_at": mon.get("checked_at"),
+            "detail": email_detail,
+        }
     else:
         email_entry = {
             "state": "linked", "badge": "Linked", "reason_category": "action_required",
-            "linked": True, "verified": False, "operational": False, "email": mb_email,
-            "last_sync_at": mb.get("last_sync_at"), "checked_at": mon.get("checked_at") if mon_ok else None,
+            "linked": True, "configured": any_email_server, "authorized": False, "verified": False, "available": False, "operational": False,
+            "email": mb_email, "last_sync_at": mb.get("last_sync_at"), "checked_at": mon.get("checked_at") if mon_ok else None,
             "detail": f"{mb_email} is linked to this workspace. Run Check connection in Email settings to verify token access.",
         }
 
@@ -867,131 +1267,322 @@ async def workspace_readiness(business: UUID, authorization: Auth = None):
     pub_on = bool(pub_site and pub_site.get("enabled"))
     hook_on = bool(isinstance(web_hook, dict) and web_hook.get("enabled"))
     web_last = health.get("website_last_event")
+    master_ok = len(os.getenv("WEBHOOK_MASTER_SECRET", "").strip()) >= 43
+    pub_flag_ok = _flag("ENABLE_PUBLIC_WEBSITE")
+    custom_domain = str((pub_site or {}).get("custom_domain") or "").strip()
+    custom_domain_verified = bool((pub_site or {}).get("verified_at")) if custom_domain else True
+    pub_usable = bool(pub_on and pub_flag_ok and custom_domain_verified)
+    hook_usable = bool(hook_on and master_ok)
+    web_linked = bool(pub_on or hook_on)
+    web_verified = bool(((pub_site and (pub_site.get("verified_at") or pub_site.get("installed_at"))) or web_last or hook_usable) and (not custom_domain or custom_domain_verified))
+    web_available = bool((pub_usable or hook_usable) and not maint and not admin_blocked)
+    web_operational = bool(web_linked and web_verified and web_available)
+
     if pub_on or hook_on:
-        web_verified = bool((pub_site and (pub_site.get("verified_at") or pub_site.get("installed_at"))) or web_last)
+        if maint or admin_blocked:
+            web_state, web_badge, web_cat = "paused", "Paused", "unavailable_infrastructure"
+            web_detail = "Website intake is configured, while maintenance mode or workspace suspension is active."
+        elif custom_domain and not custom_domain_verified and not hook_usable:
+            web_state, web_badge, web_cat = "action_required", "Verify domain", "action_required"
+            web_detail = f"Verify DNS records for custom domain {custom_domain} in Website settings."
+        elif not (pub_usable or hook_usable):
+            web_state, web_badge, web_cat = "disabled", "Disabled", "unavailable_infrastructure"
+            web_detail = "Website configuration is saved, while public intake flags or webhook master secret are disabled on the server."
+        elif not web_verified:
+            web_state, web_badge, web_cat = "linked", "Linked", "ready"
+            web_detail = "Website form or webhook is connected and awaiting verification or first enquiry."
+        else:
+            web_state, web_badge, web_cat = "operational", "Operational", "ready"
+            web_detail = "Website form or webhook is connected and accepting enquiries."
         web_entry = {
-            "state": "operational" if web_verified else "verified",
-            "badge": "Operational" if web_verified else "Linked",
-            "reason_category": "ready",
-            "linked": True,
-            "verified": web_verified or hook_on or pub_on,
-            "operational": True,
-            "last_event_at": web_last,
-            "detail": "Website form or webhook is connected and accepting enquiries.",
+            "state": web_state, "badge": web_badge, "reason_category": web_cat,
+            "linked": True, "configured": web_linked, "authorized": not admin_blocked, "verified": web_verified, "available": web_available, "operational": web_operational,
+            "last_event_at": web_last, "detail": web_detail,
         }
-    elif not _flag("ENABLE_PUBLIC_WEBSITE") and not _present("WEBHOOK_MASTER_SECRET"):
+    elif not pub_flag_ok and not master_ok:
         web_entry = {
             "state": "disabled", "badge": "Disabled", "reason_category": "unavailable_infrastructure",
-            "linked": False, "verified": False, "operational": False, "last_event_at": web_last,
-            "detail": "Public website intake is currently disabled on the server.",
+            "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+            "last_event_at": web_last, "detail": "Public website intake and webhook secrets are currently disabled on the server.",
         }
     else:
         web_entry = {
             "state": "action_required", "badge": "Not connected", "reason_category": "action_required",
-            "linked": False, "verified": False, "operational": False, "last_event_at": web_last,
-            "detail": "Create a hosted enquiry form or embed script in Website settings.",
+            "linked": False, "configured": pub_flag_ok or master_ok, "authorized": not admin_blocked, "verified": False, "available": False, "operational": False,
+            "last_event_at": web_last, "detail": "Create a hosted enquiry form or embed script in Website settings.",
         }
 
     # --- Authoritative Calling / Voice Status ---
     v_prov = providers["voice_calls"]
     v_rt = cron_worker.voice_runtime_status()
     calling_approved = bool(isinstance(verify_data, dict) and verify_data.get("calling_approved"))
-    if v_prov["state"] == "missing_config":
+    voice_cfg_ok = v_prov["state"] != "missing_config"
+    voice_flags_ok = bool(v_rt["ready"] and telephony.independent_enabled() and _flag("ENABLE_RC7_EXOTEL_ADAPTER") and usage_guard_ok)
+    voice_available = bool(voice_cfg_ok and voice_flags_ok and execution_available and not maint and not platform_paused and not admin_blocked)
+    voice_operational = bool(calling_approved and voice_available and billing_eligible and auto_on)
+
+    if not voice_cfg_ok:
         calls_entry = {
             "state": "disabled", "badge": "Disabled", "reason_category": "missing_credentials",
-            "linked": False, "verified": False, "operational": False,
+            "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
             "detail": "Live calling is unavailable because telephony and speech provider credentials are not set on the server. Calling hours & DNC preferences can still be saved.",
         }
-    elif not v_rt["ready"]:
+    elif not voice_flags_ok:
         why = (
-            "persistent voice storage and live voice execution require a dedicated worker runtime"
+            "persistent voice storage and live voice execution require a dedicated POSIX worker runtime"
             if not (v_rt["posix_platform"] and v_rt["spool_configured"])
-            else "live calling dispatch flag is paused on the server"
+            else "live calling dispatch or usage-guard flags are disabled on the server"
         )
         calls_entry = {
             "state": "disabled", "badge": "Disabled", "reason_category": "unavailable_infrastructure",
-            "linked": False, "verified": False, "operational": False,
+            "linked": calling_approved, "configured": True, "authorized": calling_approved, "verified": calling_approved, "available": False, "operational": False,
             "detail": f"Live AI calls are disabled ({why}). Calling hours and Do Not Call rules can still be configured.",
         }
     elif not calling_approved:
         calls_entry = {
-            "state": "action_required", "badge": "Approval pending", "reason_category": "pending_approval",
-            "linked": True, "verified": False, "operational": False,
+            "state": "approval_pending", "badge": "Approval pending", "reason_category": "pending_approval",
+            "linked": True, "configured": True, "authorized": False, "verified": False, "available": False, "operational": False,
             "detail": "Complete Business verification in Settings so EngineerDesk can approve live AI calling.",
+        }
+    elif maint or platform_paused or admin_blocked:
+        calls_entry = {
+            "state": "paused", "badge": "Paused", "reason_category": "unavailable_infrastructure",
+            "linked": True, "configured": True, "authorized": True, "verified": True, "available": False, "operational": False,
+            "detail": "AI calling is verified, while platform maintenance, global pause, or workspace suspension is active.",
+        }
+    elif not execution_available:
+        calls_entry = {
+            "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure",
+            "linked": True, "configured": True, "authorized": True, "verified": True, "available": False, "operational": False,
+            "detail": "AI calling is verified, while the execution engine is currently unavailable.",
+        }
+    elif not billing_eligible:
+        calls_entry = {
+            "state": "paused", "badge": "Billing required", "reason_category": "action_required",
+            "linked": True, "configured": True, "authorized": True, "verified": True, "available": True, "operational": False,
+            "detail": "AI calling is verified, but an active or complimentary subscription is required for live calls.",
+        }
+    elif not auto_on:
+        calls_entry = {
+            "state": "paused", "badge": "Paused", "reason_category": "ready",
+            "linked": True, "configured": True, "authorized": True, "verified": True, "available": True, "operational": False,
+            "detail": "AI calling is approved and ready, while workspace automation is paused.",
         }
     else:
         calls_entry = {
             "state": "operational", "badge": "Operational", "reason_category": "ready",
-            "linked": True, "verified": True, "operational": True,
+            "linked": True, "configured": True, "authorized": True, "verified": True, "available": True, "operational": True,
             "detail": "AI calling runtime and KYC verification are active within configured calling hours.",
         }
 
     # --- Authoritative WhatsApp Status ---
-    wa_st = wa.get("status", "not_connected") if isinstance(wa, dict) else "not_connected"
-    wa_prov = providers["whatsapp"]
-    if wa_prov["state"] == "missing_config":
-        wa_entry = {
-            "state": "disabled", "badge": "Disabled", "reason_category": "missing_credentials",
-            "linked": wa_st != "not_connected", "verified": False, "operational": False,
-            "detail": "WhatsApp Business Cloud API server credentials are not configured yet.",
+    wa_entry = _evaluate_whatsapp_readiness(
+        wa=wa,
+        wa_auth=wa_auth,
+        wa_templates=wa_templates,
+        execution_available=execution_available,
+        maint=maint,
+        config_available=config_available,
+        platform_paused=platform_paused,
+        admin_blocked=admin_blocked,
+        billing_eligible=billing_eligible,
+        auto_on=auto_on,
+    )
+
+    # --- Authoritative Notifications Status ---
+    push_prov = providers["notifications"]
+    server_push_ok = push_prov["state"] == "locally_validated"
+    push_avail = bool(push_state.get("available"))
+    push_enabled_ws = bool(push_state.get("push_enabled")) if push_avail else False
+    active_devs = push_state.get("active_devices")
+    verified_delivs = push_state.get("verified_deliveries")
+    fcm_verified = bool(push_avail and push_enabled_ws and (active_devs or 0) > 0 and isinstance(verified_delivs, int) and verified_delivs > 0)
+
+    if not server_push_ok:
+        push_entry = {
+            "state": "disabled", "badge": "Disabled",
+            "reason_category": "missing_credentials" if push_prov["state"] == "config_present" else "unavailable_infrastructure",
+            "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+            "active_devices": None, "detail": push_prov["label"],
         }
-    elif wa_st == "connected":
-        wa_live = bool(_present("WHATSAPP_ACCESS_TOKEN") or _present("WHATSAPP_TENANT_TOKENS_JSON"))
-        wa_entry = {
-            "state": "operational" if wa_live else "verified",
-            "badge": "Operational" if wa_live else "Verified",
-            "reason_category": "ready" if wa_live else "pending_approval",
-            "linked": True, "verified": True, "operational": wa_live,
-            "detail": wa.get("display_number") or "WhatsApp Business number verified.",
+    elif not push_avail:
+        push_entry = {
+            "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure",
+            "linked": notifications.push_enabled(), "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+            "active_devices": None, "detail": "Push server credentials are present, but workspace notification settings and registered devices could not be verified.",
         }
-    elif wa_st == "pending_approval":
-        wa_entry = {
-            "state": "linked", "badge": "Approval pending", "reason_category": "pending_approval",
-            "linked": True, "verified": False, "operational": False,
-            "detail": "WhatsApp identifiers saved; tap Verify connection or await Meta Business approval.",
+    elif not push_enabled_ws:
+        push_entry = {
+            "state": "disabled", "badge": "Paused", "reason_category": "action_required",
+            "linked": False, "configured": False, "authorized": False, "verified": fcm_verified, "available": execution_available and not maint and not platform_paused, "operational": False,
+            "active_devices": active_devs, "detail": "Push notifications are turned off in Notification settings.",
         }
-    elif wa_st == "reauth_required":
-        wa_entry = {
-            "state": "action_required", "badge": "Action required", "reason_category": "action_required",
-            "linked": True, "verified": False, "operational": False,
-            "detail": "WhatsApp authorization expired. Open WhatsApp settings to verify again.",
+    elif (active_devs or 0) == 0:
+        push_entry = {
+            "state": "action_required", "badge": "No devices", "reason_category": "action_required",
+            "linked": True, "configured": False, "authorized": not admin_blocked, "verified": False, "available": execution_available and not maint and not platform_paused, "operational": False,
+            "active_devices": 0, "detail": "Push notifications are enabled, but no active mobile device is registered for this workspace.",
+        }
+    elif maint or platform_paused or admin_blocked:
+        push_entry = {
+            "state": "paused", "badge": "Paused", "reason_category": "unavailable_infrastructure",
+            "linked": True, "configured": True, "authorized": False, "verified": fcm_verified, "available": False, "operational": False,
+            "active_devices": active_devs, "detail": "Push devices are registered, while platform maintenance or pause is active.",
+        }
+    elif not execution_available:
+        push_entry = {
+            "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure",
+            "linked": True, "configured": True, "authorized": True, "verified": fcm_verified, "available": False, "operational": False,
+            "active_devices": active_devs, "detail": "Push devices are registered, while the platform execution engine is currently unavailable.",
+        }
+    elif not fcm_verified:
+        push_entry = {
+            "state": "approval_pending", "badge": "Unverified", "reason_category": "pending_approval",
+            "linked": True, "configured": True, "authorized": True, "verified": False, "available": True, "operational": False,
+            "active_devices": active_devs, "detail": f"Push notifications configured for {active_devs} active device(s); live FCM delivery has not yet been confirmed.",
         }
     else:
-        wa_entry = {
-            "state": "action_required", "badge": "Not connected", "reason_category": "action_required",
-            "linked": False, "verified": False, "operational": False,
-            "detail": "Save your WhatsApp Business number and Phone Number ID in Connected services.",
+        push_entry = {
+            "state": "operational", "badge": "Operational", "reason_category": "ready",
+            "linked": True, "configured": True, "authorized": True, "verified": True, "available": True, "operational": True,
+            "active_devices": active_devs, "detail": f"Push notifications operational across {active_devs} active device(s).",
         }
 
-    # --- Notifications & Billing Summary ---
-    push_prov = providers["notifications"]
-    push_entry = {
-        "state": "operational" if push_prov["state"] == "locally_validated" else "disabled",
-        "badge": "Enabled" if push_prov["state"] == "locally_validated" else "Disabled",
-        "reason_category": "ready" if push_prov["state"] == "locally_validated" else ("missing_credentials" if push_prov["state"] == "config_present" else "unavailable_infrastructure"),
-        "linked": notifications.push_enabled(),
-        "verified": push_prov["state"] == "locally_validated",
-        "operational": push_prov["state"] == "locally_validated",
-        "detail": push_prov["label"],
-    }
-    sub_status = str((summary or {}).get("status") or "unpaid")
+    # --- Authoritative Billing Status ---
     pay_ok = billing.payment_enabled()
-    billing_entry = {
-        "state": "operational" if sub_status in ("active", "complimentary") else "action_required",
-        "badge": "Complimentary" if sub_status == "complimentary" else ("Active" if sub_status == "active" else sub_status.replace("_", " ").capitalize()),
-        "reason_category": "ready" if pay_ok or sub_status in ("active", "complimentary") else "missing_credentials",
-        "linked": True,
-        "verified": sub_status in ("active", "complimentary"),
-        "operational": sub_status in ("active", "complimentary"),
-        "checkout_enabled": pay_ok,
-        "platform_paise": 75000,
-        "detail": f"Subscription {sub_status.replace('_', ' ')} · ₹750.00/month + metered usage.",
-    }
+    if not summary_ok:
+        billing_entry = {
+            "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure",
+            "linked": False, "configured": False, "authorized": False, "verified": False, "available": False, "operational": False,
+            "checkout_enabled": pay_ok, "rates_available": False, "platform_paise": 75000,
+            "detail": "Commercial billing summary is temporarily unavailable.",
+        }
+    else:
+        assert sub_status is not None
+        rates = summary.get("rates") if isinstance(summary, dict) else None
+        rates_ok = isinstance(rates, dict) and len(rates) > 0
+        bill_operational = bool(billing_eligible and rates_ok and usage_guard_ok and not admin_blocked)
+        if not billing_eligible:
+            bill_state = "action_required"
+            bill_badge = sub_status.replace("_", " ").capitalize()
+            bill_cat = "action_required" if pay_ok else "missing_credentials"
+            bill_detail = f"Subscription is {sub_status.replace('_', ' ')} · ₹750.00/month + metered usage."
+        elif not usage_guard_ok or not rates_ok:
+            bill_state = "verified"
+            bill_badge = "Metering paused" if not usage_guard_ok else "Rates unavailable"
+            bill_cat = "pending_approval"
+            bill_detail = (
+                "Subscription is active, while metered usage guard is disabled on the server."
+                if not usage_guard_ok
+                else "Subscription is active, while metered usage rate schedule is unavailable."
+            )
+        else:
+            bill_state = "operational"
+            bill_badge = "Complimentary" if sub_status == "complimentary" else "Active"
+            bill_cat = "ready"
+            bill_detail = f"Subscription {sub_status.replace('_', ' ')} · ₹750.00/month + metered usage."
+        billing_entry = {
+            "state": bill_state, "badge": bill_badge, "reason_category": bill_cat,
+            "linked": True, "configured": True, "authorized": billing_eligible, "verified": billing_eligible,
+            "available": bool(pay_ok or billing_eligible), "operational": bill_operational,
+            "checkout_enabled": pay_ok, "rates_available": rates_ok, "platform_paise": 75000, "detail": bill_detail,
+        }
 
-    return gmail.no_cache({
-        "result": "ok",
-        "owner": True,
-        "maintenance_mode": bool(cfg.get("maintenance_mode")),
+    # --- Authoritative Automation Status (strictly separates config, preference, execution availability, channel auth & dispatch permission) ---
+    channel_authorized = any(ch["authorized"] for ch in (email_entry, calls_entry, wa_entry))
+    channel_dispatch_permitted = any(ch["operational"] for ch in (email_entry, calls_entry, wa_entry))
+    any_channel_configured = any(ch["linked"] for ch in (email_entry, calls_entry, wa_entry))
+    has_knowledge = bool(health.get("automation_ready")) or (knowledge_ok is True)
+    auto_configured = bool(any_channel_configured and (knowledge_ok is not False or bool(health.get("automation_ready"))))
+    auto_authorized = bool(auto_configured and billing_eligible and channel_authorized and not admin_blocked)
+    auto_verified = bool(health.get("automation_ready") or (auto_configured and channel_authorized))
+    auto_available = bool(execution_available and not maint and not platform_paused and not admin_blocked)
+    auto_operational = bool(
+        auto_on
+        and auto_configured
+        and auto_verified
+        and billing_eligible
+        and auto_available
+        and channel_dispatch_permitted
+    )
+    auto_common = {
+        "linked": auto_on,
+        "workspace_automation_enabled": auto_on,
+        "configured": auto_configured,
+        "authorized": auto_authorized,
+        "verified": auto_verified,
+        "available": auto_available,
+        "platform_execution_available": execution_available,
+        "channel_authorized": channel_authorized,
+        "channel_dispatch_permitted": channel_dispatch_permitted,
+        "commercial_eligible": billing_eligible,
+        "operational": auto_operational,
+    }
+    if maint:
+        auto_entry = {
+            **auto_common,
+            "state": "paused", "badge": "Maintenance", "reason_category": "unavailable_infrastructure",
+            "detail": "Platform is in maintenance mode or runtime config is unavailable; autonomous execution is paused.",
+        }
+    elif platform_paused:
+        auto_entry = {
+            **auto_common,
+            "state": "paused", "badge": "Paused", "reason_category": "unavailable_infrastructure",
+            "detail": "Platform control has paused autonomous execution across workspaces.",
+        }
+    elif admin_blocked:
+        auto_entry = {
+            **auto_common,
+            "state": "disabled", "badge": "Suspended", "reason_category": "unavailable_infrastructure",
+            "detail": "This workspace is suspended or retained; autonomous dispatch is disabled.",
+        }
+    elif not summary_ok:
+        auto_entry = {
+            **auto_common,
+            "state": "unavailable", "badge": "Unavailable", "reason_category": "unavailable_infrastructure",
+            "detail": "Commercial billing status could not be verified for autonomous execution.",
+        }
+    elif not billing_eligible:
+        auto_entry = {
+            **auto_common,
+            "state": "action_required", "badge": "Billing required", "reason_category": "action_required",
+            "detail": "Activate an active or complimentary subscription before autonomous engagement can run.",
+        }
+    elif not execution_available:
+        auto_entry = {
+            **auto_common,
+            "state": "disabled" if execution.get("state") == "disabled" else "unavailable",
+            "badge": "Execution disabled" if execution.get("state") == "disabled" else "Execution unavailable",
+            "reason_category": "unavailable_infrastructure",
+            "detail": f"Workspace automation is {'enabled' if auto_on else 'paused'}, while platform execution is currently {execution.get('badge', 'unavailable').lower()} ({execution.get('detail', '')}).",
+        }
+    elif not auto_on:
+        auto_entry = {
+            **auto_common,
+            "state": "disabled", "badge": "Paused",
+            "reason_category": "ready" if channel_authorized else "action_required",
+            "detail": "Setup checked; workspace autonomous engagement is currently paused.",
+        }
+    elif not health.get("automation_ready") and not (has_knowledge and email_verified):
+        auto_entry = {
+            **auto_common,
+            "state": "action_required", "badge": "Action required", "reason_category": "action_required",
+            "detail": "Complete business knowledge and verify a communication channel before autonomous execution can run.",
+        }
+    elif not channel_dispatch_permitted:
+        auto_entry = {
+            **auto_common,
+            "state": "paused", "badge": "Paused", "reason_category": "pending_approval",
+            "detail": "Workspace automation is enabled and platform execution is ready, while outbound channel dispatch controls are not yet active.",
+        }
+    else:
+        auto_entry = {
+            **auto_common,
+            "state": "operational", "badge": "Operational", "reason_category": "ready",
+            "detail": "Autonomous engagement is operational within your spending limits and calling hours.",
+        }
+
+    return {
         "execution": execution,
         "integrations": {
             "automation": auto_entry,
@@ -1006,6 +1597,138 @@ async def workspace_readiness(business: UUID, authorization: Auth = None):
             "website_connected": bool(web_entry["linked"]),
             "channel_connected": bool(email_entry["linked"] or calls_entry["operational"] or wa_entry["linked"]),
         },
+    }
+
+
+@router.get("/workspaces/{business}/readiness")
+async def workspace_readiness(business: UUID, authorization: Auth = None):
+    """Single authoritative sanitized operational health + per-workspace integration readiness endpoint."""
+    if __package__:
+        from . import cron_worker
+    else:
+        import cron_worker
+
+    m = gmail.core()
+    uid = await m.user_id(authorization)
+    b = str(business)
+    feed = await _safe_rpc(m, "notification_feed", {"p_user": uid, "p_business": b})
+    if not isinstance(feed, dict) or feed.get("result") != "ok":
+        raise HTTPException(403, "Workspace access required")
+
+    is_owner = isinstance(feed.get("health"), dict)
+    health = dict(feed.get("health")) if is_owner else {}
+    health.pop("worker", None)
+    cfg = await effective_config(strict=True)
+    config_available = bool(cfg.get("config_available", True))
+    maint = bool(cfg.get("maintenance_mode")) or (not config_available)
+    sched_enabled = cron_worker.scheduled_enabled()
+    platform_paused_flag = await _platform_control_paused(m)
+    platform_paused = bool(platform_paused_flag) if platform_paused_flag is not None else False
+
+    if not is_owner:
+        snap = await _safe_rpc(m, "rc7_cron_monitoring_snapshot", {})
+        if isinstance(snap, dict) and isinstance(snap.get("scheduler"), dict) and snap["scheduler"].get("scheduler_enabled") is False:
+            platform_paused = platform_paused or bool(snap["scheduler"].get("paused"))
+        if sched_enabled:
+            execution = _classify_scheduled_execution(
+                snap,
+                maintenance_mode=maint,
+                platform_paused=platform_paused,
+                config_available=config_available,
+                pending_jobs=None,
+            )
+        else:
+            worker_snap = snap.get("worker") if isinstance(snap, dict) else None
+            execution = _classify_worker_execution(
+                None,
+                worker_snap=worker_snap if isinstance(worker_snap, dict) else None,
+                maintenance_mode=maint,
+                platform_paused=platform_paused,
+                config_available=config_available,
+                pending_jobs=None,
+            )
+        return gmail.no_cache({
+            "result": "ok",
+            "owner": False,
+            "maintenance_mode": maint,
+            "execution": execution,
+            "integrations": {},
+            "onboarding": None,
+        })
+
+    mailbox_task = _safe_rpc(m, "gmail_manage", {"p_user": uid, "p_business": b, "p_action": "status"})
+    monitor_task = _safe_rpc(m, "email_monitor_status", {"p_user": uid, "p_business": b})
+    web_hook_task = _safe_rpc(m, "website_manage", {"p_user": uid, "p_business": b, "p_action": "status"})
+    web_pub_task = _safe_rpc(m, "public_site_manage", {"p_user": uid, "p_business": b, "p_action": "status", "p_config": {}})
+    wa_task = _safe_rpc(m, "rc7_whatsapp_status", {"p_user": uid, "p_business": b})
+    summary_task = _safe_rpc(m, "commercial_summary", {"p_user": uid, "p_business": b})
+    verify_task = _safe_rpc(m, "customer_case_list", {"p_user": uid, "p_business": b, "p_kind": "verification"})
+    cron_task = _safe_rpc(m, "rc7_cron_monitoring_snapshot", {}) if sched_enabled else asyncio.sleep(0, result=None)
+    pending_task = _tenant_pending_jobs(m, b)
+    biz_task = _workspace_business_record(m, b)
+    knowledge_task = _workspace_knowledge_present(m, b)
+    push_task = _tenant_push_state(m, b)
+
+    (
+        mailbox, mon, web_hook, web_pub, wa, summary, verify_data, cron_snap,
+        tenant_pending, biz_rec, knowledge_ok, push_state,
+    ) = await asyncio.gather(
+        mailbox_task, monitor_task, web_hook_task, web_pub_task, wa_task, summary_task, verify_task, cron_task,
+        pending_task, biz_task, knowledge_task, push_task,
+    )
+
+    wa_pid = str(wa.get("phone_number_id") or "").strip() if isinstance(wa, dict) else ""
+    wa_auth_task = whatsapp_service.authorize_tenant_phone(m, b, wa_pid) if wa_pid else asyncio.sleep(0, result=None)
+    wa_tmpl_task = _tenant_wa_template_evidence(m, b, wa if isinstance(wa, dict) else None)
+    wa_auth, wa_templates = await asyncio.gather(wa_auth_task, wa_tmpl_task)
+
+    if sched_enabled:
+        execution = _classify_scheduled_execution(
+            cron_snap,
+            maintenance_mode=maint,
+            platform_paused=platform_paused,
+            config_available=config_available,
+            pending_jobs=tenant_pending,
+        )
+    else:
+        raw_health_for_exec = feed.get("health") if isinstance(feed.get("health"), dict) else None
+        execution = _classify_worker_execution(
+            raw_health_for_exec,
+            maintenance_mode=maint,
+            platform_paused=platform_paused,
+            config_available=config_available,
+            pending_jobs=tenant_pending,
+        )
+
+    providers = provider_readiness(
+        workspace_wa=wa if isinstance(wa, dict) else None,
+        wa_auth=wa_auth,
+        db_verified=config_available,
+    )
+    computed = _compute_workspace_readiness(
+        cfg=cfg,
+        execution=execution,
+        providers=providers,
+        health=health,
+        mailbox=mailbox,
+        mon=mon,
+        web_hook=web_hook,
+        web_pub=web_pub,
+        wa=wa,
+        wa_auth=wa_auth,
+        wa_templates=wa_templates,
+        summary=summary,
+        verify_data=verify_data,
+        push_state=push_state,
+        platform_paused=platform_paused,
+        biz_rec=biz_rec,
+        knowledge_ok=knowledge_ok,
+    )
+    return gmail.no_cache({
+        "result": "ok",
+        "owner": True,
+        "maintenance_mode": maint,
+        **computed,
     })
 
 
@@ -1243,38 +1966,95 @@ async def admin_provision_whatsapp_template(body: WhatsAppTemplateProvisionReque
     return gmail.no_cache(res)
 
 
+async def _whatsapp_route_payload(
+    m,
+    business_id: str,
+    res: dict[str, Any],
+    *,
+    wa_auth: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if __package__:
+        from . import cron_worker
+    else:
+        import cron_worker
+
+    cfg = await effective_config(strict=True)
+    config_available = bool(cfg.get("config_available", True))
+    maint = bool(cfg.get("maintenance_mode")) or (not config_available)
+    paused_flag, biz_rec, wa_templates = await asyncio.gather(
+        _platform_control_paused(m),
+        _workspace_business_record(m, business_id),
+        _tenant_wa_template_evidence(m, business_id, res),
+    )
+    platform_paused = bool(paused_flag) if paused_flag is not None else False
+    admin_blocked = bool(biz_rec and (biz_rec.get("admin_suspended") or biz_rec.get("retained_workspace")))
+    auto_on = bool(biz_rec.get("automation_on")) if (isinstance(biz_rec, dict) and "automation_on" in biz_rec) else None
+    billing_eligible = bool(isinstance(biz_rec, dict) and (not admin_blocked)) if biz_rec is not None else True
+    execution_available = (not maint) and (not platform_paused) and (
+        cron_worker.scheduled_enabled() or bool(os.getenv("ENABLE_RC7_FOLLOWUP_WORKER", "").lower() == "true")
+    )
+    readiness = _evaluate_whatsapp_readiness(
+        wa=res,
+        wa_auth=wa_auth,
+        wa_templates=wa_templates,
+        execution_available=execution_available,
+        maint=maint,
+        config_available=config_available,
+        platform_paused=platform_paused,
+        admin_blocked=admin_blocked,
+        billing_eligible=billing_eligible,
+        auto_on=auto_on,
+    )
+    return gmail.no_cache({
+        **res,
+        "platform_readiness": provider_readiness(workspace_wa=res, wa_auth=wa_auth, db_verified=config_available)["whatsapp"],
+        "readiness": readiness,
+    })
+
+
 @router.get("/workspaces/{business}/whatsapp")
 async def get_whatsapp(business: UUID, authorization: Auth = None):
     m = gmail.core()
     uid = await m.user_id(authorization)
-    res = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
+    b = str(business)
+    res = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": b})
     if not isinstance(res, dict) or res.get("result") != "ok":
         raise HTTPException(403, "Owner access required")
-    return gmail.no_cache({**res, "platform_readiness": provider_readiness(workspace_wa=res)["whatsapp"]})
+    wa_pid = str(res.get("phone_number_id") or "").strip()
+    wa_auth = await whatsapp_service.authorize_tenant_phone(m, b, wa_pid) if wa_pid else None
+    return await _whatsapp_route_payload(m, b, res, wa_auth=wa_auth)
 
 
 @router.post("/workspaces/{business}/whatsapp")
 async def configure_whatsapp(business: UUID, body: WhatsAppConnect, authorization: Auth = None):
     m = gmail.core()
     uid = await m.user_id(authorization)
+    b = str(business)
+    wa_auth: dict[str, Any] | None = None
     if body.action == "connect":
         # Verify workspace authorization/ownership BEFORE writing phone_number_id (prevents squatting/claiming another tenant's number).
-        st = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
+        st = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": b})
         if not isinstance(st, dict) or st.get("result") != "ok":
             raise HTTPException(403, "Owner access required")
-        tok, claimed_by_other = whatsapp_service.tenant_map_token(str(business), body.phone_number_id)
+        tok, claimed_by_other = whatsapp_service.tenant_map_token(b, body.phone_number_id)
         if claimed_by_other:
             raise HTTPException(409, "Phone Number ID is already bound to another workspace")
-        binding = await m.rpc("rc7_whatsapp_check_binding", {"p_business": str(business), "p_phone_number_id": body.phone_number_id})
+        binding = await m.rpc("rc7_whatsapp_check_binding", {"p_business": b, "p_phone_number_id": body.phone_number_id})
         if isinstance(binding, dict) and binding.get("claimed_by_other"):
             raise HTTPException(409, "Phone Number ID is already bound to another workspace")
         provisioned_ok = isinstance(binding, dict) and binding.get("provisioned") is True and bool(os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip())
         if not tok and not provisioned_ok:
             raise HTTPException(403, "WhatsApp number must have a tenant-scoped token or active administrative provisioning before connecting")
+        wa_auth = {
+            "token_available": True,
+            "claimed_by_other": False,
+            "source": "tenant_map" if tok else "admin_provisioned",
+            "phone_number_id": str(body.phone_number_id or "").strip() or None,
+        }
 
     res = await m.rpc("rc7_whatsapp_configure", {
         "p_user": uid,
-        "p_business": str(business),
+        "p_business": b,
         "p_action": body.action,
         "p_phone_number_id": body.phone_number_id,
         "p_display_number": body.display_number,
@@ -1287,15 +2067,21 @@ async def configure_whatsapp(business: UUID, body: WhatsAppConnect, authorizatio
         if rstate == "conflict":
             raise HTTPException(409, "Phone Number ID is already bound to another workspace")
         raise HTTPException(422, "Invalid WhatsApp configuration")
-    return gmail.no_cache({**res, "platform_readiness": provider_readiness(workspace_wa=res)["whatsapp"]})
+    return await _whatsapp_route_payload(m, b, res, wa_auth=wa_auth)
 
 
 @router.post("/workspaces/{business}/whatsapp/verify")
 async def verify_whatsapp(business: UUID, authorization: Auth = None):
     m = gmail.core()
     uid = await m.user_id(authorization)
-    res = await whatsapp_service.verify_connection(m, uid, str(business))
-    return gmail.no_cache({**res, "platform_readiness": provider_readiness(workspace_wa=res)["whatsapp"]})
+    b = str(business)
+    res = await whatsapp_service.verify_connection(m, uid, b)
+    wa_auth = (
+        {"token_available": res.get("status") == "connected", "claimed_by_other": False, "source": "verified"}
+        if isinstance(res, dict) and res.get("phone_number_id")
+        else None
+    )
+    return await _whatsapp_route_payload(m, b, res, wa_auth=wa_auth)
 
 
 @router.post("/workspaces/{business}/whatsapp/templates")
@@ -1517,9 +2303,10 @@ async def _execute_bound_action(m, uid: str, business: UUID, action_name: str, p
         )
 
     cfg = await effective_config(strict=True)
-    if cfg.get("maintenance_mode") or not cfg.get("config_available", True):
+    paused_flag = await _platform_control_paused(m)
+    if cfg.get("maintenance_mode") or not cfg.get("config_available", True) or paused_flag is True:
         return (
-            "Platform is in maintenance mode; new autonomous actions and scheduled outreach are blocked.",
+            "Platform is in maintenance or pause mode; new autonomous actions and scheduled outreach are blocked.",
             "failed",
             [{"label": "Open Automation", "target": "Automation"}],
         )
@@ -1566,17 +2353,109 @@ async def _execute_bound_action(m, uid: str, business: UUID, action_name: str, p
     return ("Unsupported confirmed action.", "failed", [])
 
 
+async def _assistant_workspace_readiness(
+    m,
+    uid: str,
+    b: str,
+    *,
+    feed: dict[str, Any] | None,
+    summary: dict[str, Any] | None,
+    wa: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if __package__:
+        from . import cron_worker
+    else:
+        import cron_worker
+
+    cfg = await effective_config(strict=True)
+    config_available = bool(cfg.get("config_available", True))
+    maint = bool(cfg.get("maintenance_mode")) or (not config_available)
+    sched_enabled = cron_worker.scheduled_enabled()
+    paused_flag, biz_rec, knowledge_ok, push_state = await asyncio.gather(
+        _platform_control_paused(m),
+        _workspace_business_record(m, b),
+        _workspace_knowledge_present(m, b),
+        _tenant_push_state(m, b),
+    )
+    platform_paused = bool(paused_flag) if paused_flag is not None else False
+    mailbox, mon, web_hook, web_pub, verify_data, cron_snap = await asyncio.gather(
+        _safe_rpc(m, "gmail_manage", {"p_user": uid, "p_business": b, "p_action": "status"}),
+        _safe_rpc(m, "email_monitor_status", {"p_user": uid, "p_business": b}),
+        _safe_rpc(m, "website_manage", {"p_user": uid, "p_business": b, "p_action": "status"}),
+        _safe_rpc(m, "public_site_manage", {"p_user": uid, "p_business": b, "p_action": "status", "p_config": {}}),
+        _safe_rpc(m, "customer_case_list", {"p_user": uid, "p_business": b, "p_kind": "verification"}),
+        _safe_rpc(m, "rc7_cron_monitoring_snapshot", {}) if sched_enabled else asyncio.sleep(0, result=None),
+    )
+    wa_pid = str(wa.get("phone_number_id") or "").strip() if isinstance(wa, dict) else ""
+    wa_auth_task = whatsapp_service.authorize_tenant_phone(m, b, wa_pid) if wa_pid else asyncio.sleep(0, result=None)
+    wa_tmpl_task = _tenant_wa_template_evidence(m, b, wa if isinstance(wa, dict) else None)
+    wa_auth, wa_templates = await asyncio.gather(wa_auth_task, wa_tmpl_task)
+
+    raw_health = dict(feed.get("health")) if isinstance(feed, dict) and isinstance(feed.get("health"), dict) else {}
+    health = dict(raw_health)
+    health.pop("worker", None)
+    if sched_enabled:
+        execution = _classify_scheduled_execution(
+            cron_snap,
+            maintenance_mode=maint,
+            platform_paused=platform_paused,
+            config_available=config_available,
+            pending_jobs=None,
+        )
+    else:
+        execution = _classify_worker_execution(
+            raw_health,
+            maintenance_mode=maint,
+            platform_paused=platform_paused,
+            config_available=config_available,
+            pending_jobs=None,
+        )
+    providers = provider_readiness(
+        workspace_wa=wa if isinstance(wa, dict) else None,
+        wa_auth=wa_auth,
+        db_verified=config_available,
+    )
+    return _compute_workspace_readiness(
+        cfg=cfg,
+        execution=execution,
+        providers=providers,
+        health=health,
+        mailbox=mailbox,
+        mon=mon,
+        web_hook=web_hook,
+        web_pub=web_pub,
+        wa=wa,
+        wa_auth=wa_auth,
+        wa_templates=wa_templates,
+        summary=summary,
+        verify_data=verify_data,
+        push_state=push_state,
+        platform_paused=platform_paused,
+        biz_rec=biz_rec,
+        knowledge_ok=knowledge_ok,
+    )
+
+
+def _format_automation_phrase(auto_info: dict[str, Any]) -> str:
+    if auto_info.get("operational"):
+        return "active and operational"
+    if auto_info.get("workspace_automation_enabled"):
+        return f"active in workspace settings, currently {auto_info.get('badge', 'paused').lower()} ({auto_info.get('detail', '')})"
+    return f"paused ({auto_info.get('detail', 'workspace automation is off')})"
+
+
 @router.post("/workspaces/{business}/assistant")
 async def assistant_operate(business: UUID, body: AssistantQuery, authorization: Auth = None):
     m = gmail.core()
     uid = await m.user_id(authorization)
-    summary = await m.rpc("commercial_summary", {"p_user": uid, "p_business": str(business)})
+    b = str(business)
+    summary = await m.rpc("commercial_summary", {"p_user": uid, "p_business": b})
     if not isinstance(summary, dict) or summary.get("result") != "ok":
         raise HTTPException(403, "Owner access required")
 
     if body.confirmation_token:
         confirmed = await m.rpc("rc7_confirm_assistant_action", {
-            "p_user": uid, "p_business": str(business), "p_token": body.confirmation_token,
+            "p_user": uid, "p_business": b, "p_token": body.confirmation_token,
         })
         if not isinstance(confirmed, dict) or confirmed.get("result") != "ok":
             raise HTTPException(409, "Confirmation token is invalid, expired, or already used")
@@ -1590,10 +2469,14 @@ async def assistant_operate(business: UUID, body: AssistantQuery, authorization:
 
     parsed = await _extract_assistant_intent(body.prompt)
     intent = parsed.get("intent", "diagnostics")
-    readiness = provider_readiness(db_verified=True)
-    wa = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": str(business)})
-    followups = await m.rpc("rc7_get_followup_rules", {"p_user": uid, "p_business": str(business)})
-    feed = await m.rpc("notification_feed", {"p_user": uid, "p_business": str(business)})
+    wa = await m.rpc("rc7_whatsapp_status", {"p_user": uid, "p_business": b})
+    followups = await m.rpc("rc7_get_followup_rules", {"p_user": uid, "p_business": b})
+    feed = await m.rpc("notification_feed", {"p_user": uid, "p_business": b})
+
+    followups_ok = isinstance(followups, dict) and followups.get("result") == "ok" and isinstance(followups.get("upcoming_jobs"), list)
+    upcoming = followups["upcoming_jobs"] if followups_ok else None
+    events_ok = isinstance(feed, dict) and feed.get("result") == "ok" and isinstance(feed.get("events"), list)
+    events = feed["events"] if events_ok else None
 
     if intent == "spending":
         finalized = (summary.get("monthly_finalized_paise") or 0) / 100
@@ -1603,29 +2486,36 @@ async def assistant_operate(business: UUID, body: AssistantQuery, authorization:
         reply = f"₹{finalized:.2f} finalized and ₹{pending:.2f} pending this month, with ₹{remaining:.2f} remaining under your ₹{limit:.2f} monthly limit."
         action_name, status, actions = "spending_today", "completed", [{"label": "Manage spending limits", "target": "Usage & spending limits"}]
     elif intent == "whatsapp":
-        wa_state = wa.get("status", "not_connected") if isinstance(wa, dict) else "not_connected"
-        reply = f"WhatsApp workspace status is {wa_state.replace('_', ' ')}. Platform Meta readiness: {readiness['whatsapp']['label']}."
+        ws_ready = await _assistant_workspace_readiness(m, uid, b, feed=feed if isinstance(feed, dict) else None, summary=summary, wa=wa if isinstance(wa, dict) else None)
+        wa_info = ws_ready["integrations"]["whatsapp"]
+        reply = f"WhatsApp workspace status: {wa_info['badge']}. {wa_info['detail']}"
         action_name, status, actions = "check_whatsapp", "completed", [{"label": "Open WhatsApp settings", "target": "WhatsApp"}]
     elif intent == "subscription":
         sub = summary.get("status", "unknown")
         reply = f"Subscription is {sub}. Platform charge is ₹750.00/month plus metered usage."
         action_name, status, actions = "subscription_status", "completed", [{"label": "Open Subscription & billing", "target": "Subscription & billing"}]
     elif intent == "pending_followups":
-        upcoming = followups.get("upcoming_jobs", []) if isinstance(followups, dict) else []
-        reply = f"You have {len(upcoming)} scheduled follow-up job(s). First contact defaults to {followups.get('first_contact_channel', 'call')}."
+        if upcoming is not None:
+            reply = f"You have {len(upcoming)} scheduled follow-up job(s). First contact defaults to {followups.get('first_contact_channel', 'call')}."
+        else:
+            reply = "Scheduled follow-up statistics are temporarily unavailable right now."
         action_name, status, actions = "pending_followups", "completed", [{"label": "Open Follow-ups", "target": "Activity"}, {"label": "Edit rules", "target": "Automation"}]
     elif intent == "summarise_enquiries":
-        digest = await m.rpc("rc7_lead_digest", {"p_user": uid, "p_business": str(business), "p_lead": str(body.lead_id) if body.lead_id else None})
-        leads = digest.get("leads", []) if isinstance(digest, dict) and digest.get("result") == "ok" else []
+        digest = await m.rpc("rc7_lead_digest", {"p_user": uid, "p_business": b, "p_lead": str(body.lead_id) if body.lead_id else None})
+        digest_ok = isinstance(digest, dict) and digest.get("result") == "ok"
+        leads = digest.get("leads", []) if digest_ok and isinstance(digest.get("leads"), list) else []
         if leads:
             lines = [
                 f"{x.get('name', 'Customer')} ({x.get('status', 'new')}): {x.get('subject', 'Enquiry')} — \"{(x.get('enquiry_excerpt') or '').strip()[:80]}\" [{x.get('active_followups', 0)} active follow-up(s)]"
                 for x in leads[:4]
             ]
-            reply = f"{digest.get('open_count', len(leads))} open enquiry(ies): " + " | ".join(lines)
+            open_cnt = digest.get("open_count") if isinstance(digest.get("open_count"), int) else len(leads)
+            reply = f"{open_cnt} open enquiry(ies): " + " | ".join(lines)
+        elif not digest_ok:
+            reply = "Customer enquiry summary is temporarily unavailable right now."
         else:
-            health = feed.get("health", {}) if isinstance(feed, dict) else {}
-            reply = f"No open customer enquiries recorded yet. Automation is {'active' if health.get('automation_enabled') else 'paused'}."
+            health = feed.get("health", {}) if isinstance(feed, dict) and isinstance(feed.get("health"), dict) else {}
+            reply = f"No open customer enquiries recorded yet. Workspace automation setting is {'active' if health.get('automation_enabled') else 'paused'}."
         action_name, status, actions = "summarise_enquiries", "completed", [{"label": "View Customers", "target": "Customers"}, {"label": "View Activity", "target": "Activity"}]
     elif intent in ("pause_automation", "resume_automation", "schedule_callback"):
         params = {
@@ -1643,7 +2533,7 @@ async def assistant_operate(business: UUID, body: AssistantQuery, authorization:
                 else f"Queue {params['channel']} follow-up in {params['delay_minutes']} minutes"
             )
             rec = await m.rpc("rc7_record_assistant_action", {
-                "p_user": uid, "p_business": str(business), "p_action": intent,
+                "p_user": uid, "p_business": b, "p_action": intent,
                 "p_params": params, "p_status": "authorized", "p_detail": desc,
             })
             tok = rec.get("confirmation_token") if isinstance(rec, dict) else None
@@ -1657,14 +2547,14 @@ async def assistant_operate(business: UUID, body: AssistantQuery, authorization:
                 "suggested_actions": [{"label": f"Confirm: {desc}", "target": f"token:{tok}"}] if tok else [],
             })
     elif intent == "greeting":
-        health = feed.get("health", {}) if isinstance(feed, dict) else {}
-        upcoming = followups.get("upcoming_jobs", []) if isinstance(followups, dict) else []
-        events = feed.get("events", []) if isinstance(feed, dict) and isinstance(feed.get("events"), list) else []
-        auto_label = "active" if health.get("automation_enabled") else "paused"
-        sub = str(summary.get("status") or "configured").replace("_", " ")
+        ws_ready = await _assistant_workspace_readiness(m, uid, b, feed=feed if isinstance(feed, dict) else None, summary=summary, wa=wa if isinstance(wa, dict) else None)
+        auto_phrase = _format_automation_phrase(ws_ready["integrations"]["automation"])
+        sub = str(summary.get("status") or "unavailable").replace("_", " ")
+        followup_txt = f"{len(upcoming)} scheduled follow-up(s)" if upcoming is not None else "follow-up count unavailable"
+        event_txt = f"{len(events)} recent activity event(s)" if events is not None else "activity stream unavailable"
         reply = (
-            f"Hi! Welcome back. Your workspace automation is currently {auto_label}, subscription is {sub}, "
-            f"with {len(upcoming)} scheduled follow-up(s) and {len(events)} recent activity event(s). How can I help?"
+            f"Hi! Welcome back. Workspace automation is {auto_phrase}. Subscription is {sub}, "
+            f"with {followup_txt} and {event_txt}. How can I help?"
         )
         action_name, status, actions = "greeting", "completed", [
             {"label": "View Customers", "target": "Customers"},
@@ -1682,36 +2572,43 @@ async def assistant_operate(business: UUID, body: AssistantQuery, authorization:
             {"label": "Manage spending limits", "target": "Usage & spending limits"},
         ]
     elif intent == "channel_status":
-        health = feed.get("health", {}) if isinstance(feed, dict) else {}
-        wa_state = (wa.get("status", "not_connected") if isinstance(wa, dict) else "not_connected").replace("_", " ")
-        email_str = "linked" if health.get("gmail_connected") else "not connected"
-        web_str = "connected" if health.get("website_enabled") else "not connected"
-        reply = f"Channel status — Email: {email_str}; Website: {web_str}; WhatsApp: {wa_state}."
+        ws_ready = await _assistant_workspace_readiness(m, uid, b, feed=feed if isinstance(feed, dict) else None, summary=summary, wa=wa if isinstance(wa, dict) else None)
+        ints = ws_ready["integrations"]
+        reply = (
+            f"Channel status — Automation: {ints['automation']['badge']}; "
+            f"Email: {ints['email']['badge']}; Website: {ints['website']['badge']}; "
+            f"Calls: {ints['calls']['badge']}; WhatsApp: {ints['whatsapp']['badge']}; "
+            f"Notifications: {ints['notifications']['badge']}."
+        )
         action_name, status, actions = "channel_status", "completed", [
             {"label": "Open Connected services", "target": "Connected services"},
             {"label": "Open Notifications", "target": "Notifications"},
         ]
     elif intent == "diagnostics":
-        health = feed.get("health", {}) if isinstance(feed, dict) else {}
-        notes = []
-        if not health.get("gmail_connected"):
-            notes.append("Email is not linked yet")
-        if not health.get("website_enabled"):
-            notes.append("Website intake is not connected")
-        wa_state = wa.get("status", "not_connected") if isinstance(wa, dict) else "not_connected"
-        if wa_state != "connected":
-            notes.append(f"WhatsApp is {wa_state.replace('_', ' ')}")
-        if readiness.get("voice_calls", {}).get("state") != "operational":
-            notes.append("Live AI calling is paused pending server voice approval")
-        reply = "Workspace readiness check: " + ("; ".join(notes) + "." if notes else "Connected channels are verified.")
+        ws_ready = await _assistant_workspace_readiness(m, uid, b, feed=feed if isinstance(feed, dict) else None, summary=summary, wa=wa if isinstance(wa, dict) else None)
+        ints = ws_ready["integrations"]
+        notes = [f"Execution: {ws_ready['execution']['badge']}"]
+        for key, label in (
+            ("automation", "Automation"),
+            ("email", "Email"),
+            ("website", "Website"),
+            ("calls", "Calls"),
+            ("whatsapp", "WhatsApp"),
+            ("notifications", "Notifications"),
+        ):
+            entry = ints[key]
+            if not entry.get("operational"):
+                notes.append(f"{label}: {entry['badge']} — {entry['detail']}")
+        reply = "Workspace readiness check: " + ("; ".join(notes) + "." if len(notes) > 1 else f"{ws_ready['execution']['badge']}; all checked channels are operational.")
         action_name, status, actions = "diagnostics", "completed", [{"label": "Open Connected services", "target": "Connected services"}]
     else:
-        health = feed.get("health", {}) if isinstance(feed, dict) else {}
-        upcoming = followups.get("upcoming_jobs", []) if isinstance(followups, dict) else []
+        ws_ready = await _assistant_workspace_readiness(m, uid, b, feed=feed if isinstance(feed, dict) else None, summary=summary, wa=wa if isinstance(wa, dict) else None)
+        auto_phrase = _format_automation_phrase(ws_ready["integrations"]["automation"])
+        followup_txt = f"{len(upcoming)} scheduled follow-up(s)" if upcoming is not None else "follow-up statistics currently unavailable"
         reply = (
             f"I didn't match a specific workspace command for \"{body.prompt[:80]}\", "
-            f"but here is where things stand: automation is {'active' if health.get('automation_enabled') else 'paused'} "
-            f"with {len(upcoming)} scheduled follow-up(s). Try asking about recent enquiries, spending, billing, or follow-ups."
+            f"but here is where things stand: workspace automation is {auto_phrase}, "
+            f"with {followup_txt}. Try asking about recent enquiries, spending, billing, or follow-ups."
         )
         action_name, status, actions = "general_reply", "completed", [
             {"label": "View Customers", "target": "Customers"},
@@ -1719,7 +2616,7 @@ async def assistant_operate(business: UUID, body: AssistantQuery, authorization:
         ]
 
     receipt = await m.rpc("rc7_record_assistant_action", {
-        "p_user": uid, "p_business": str(business), "p_action": action_name,
+        "p_user": uid, "p_business": b, "p_action": action_name,
         "p_params": {"lead_id": str(body.lead_id) if body.lead_id else None},
         "p_status": status, "p_detail": reply[:300],
     })

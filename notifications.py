@@ -34,7 +34,11 @@ async def feed(business:UUID,authorization:Annotated[str|None,Header()]=None):
     m=core();uid=await m.user_id(authorization)
     raw = await m.rpc('notification_feed',{'p_user':uid,'p_business':str(business)})
     if isinstance(raw, dict) and raw.get('result') == 'ok':
-        raw = {**raw, 'execution_mode': 'scheduled' if cron_worker.scheduled_enabled() else 'continuous_worker'}
+        sanitized = {**raw, 'execution_mode': 'scheduled' if cron_worker.scheduled_enabled() else 'continuous_worker'}
+        # Never expose global worker heartbeat timestamps or platform-wide worker state to tenant endpoints.
+        if isinstance(sanitized.get('health'), dict):
+            sanitized['health'] = {**sanitized['health'], 'worker': None}
+        raw = sanitized
     return checked(raw)
 @router.get('/workspaces/{business}/notifications')
 async def status(business:UUID,authorization:Annotated[str|None,Header()]=None):return await manage(business,authorization,'status')

@@ -71,6 +71,118 @@ def tenant_map_token(business_id: str, phone_number_id: str) -> tuple[str | None
     return None, False
 
 
+async def _resolve_tenant_auth(m, business_id: str, phone_number_id: str | None) -> tuple[dict[str, Any], str | None]:
+    """Resolve tenant WhatsApp number ownership and credential authorization without leaking secrets."""
+    bid = str(business_id)
+    pid = str(phone_number_id or "").strip()
+    if not pid:
+        return {
+            "authorized_owner": False,
+            "claimed_by_other": False,
+            "provisioned": False,
+            "has_tenant_token": False,
+            "has_platform_token": bool(os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip()),
+            "token_available": False,
+            "binding_check_failed": False,
+            "source": "none",
+        }, None
+
+    tok, map_claimed = tenant_map_token(bid, pid)
+    platform_tok = os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip()
+    if map_claimed:
+        return {
+            "authorized_owner": False,
+            "claimed_by_other": True,
+            "provisioned": False,
+            "has_tenant_token": False,
+            "has_platform_token": bool(platform_tok),
+            "token_available": False,
+            "binding_check_failed": False,
+            "source": "claimed_by_other",
+        }, None
+
+    try:
+        binding = await m.rpc("rc7_whatsapp_check_binding", {"p_business": bid, "p_phone_number_id": pid})
+    except Exception:
+        return {
+            "authorized_owner": False,
+            "claimed_by_other": False,
+            "provisioned": False,
+            "has_tenant_token": bool(tok),
+            "has_platform_token": bool(platform_tok),
+            "token_available": False,
+            "binding_check_failed": True,
+            "source": "unavailable",
+        }, None
+
+    if not isinstance(binding, dict):
+        return {
+            "authorized_owner": False,
+            "claimed_by_other": False,
+            "provisioned": False,
+            "has_tenant_token": bool(tok),
+            "has_platform_token": bool(platform_tok),
+            "token_available": False,
+            "binding_check_failed": True,
+            "source": "unavailable",
+        }, None
+
+    db_claimed = bool(binding.get("claimed_by_other"))
+    db_prov = binding.get("provisioned") is True
+    if db_claimed:
+        return {
+            "authorized_owner": False,
+            "claimed_by_other": True,
+            "provisioned": db_prov,
+            "has_tenant_token": False,
+            "has_platform_token": bool(platform_tok),
+            "token_available": False,
+            "binding_check_failed": False,
+            "source": "claimed_by_other",
+        }, None
+
+    if tok:
+        return {
+            "authorized_owner": True,
+            "claimed_by_other": False,
+            "provisioned": db_prov,
+            "has_tenant_token": True,
+            "has_platform_token": bool(platform_tok),
+            "token_available": True,
+            "binding_check_failed": False,
+            "source": "tenant_map",
+        }, tok
+
+    if db_prov and platform_tok:
+        return {
+            "authorized_owner": True,
+            "claimed_by_other": False,
+            "provisioned": True,
+            "has_tenant_token": False,
+            "has_platform_token": True,
+            "token_available": True,
+            "binding_check_failed": False,
+            "source": "admin_provisioned",
+        }, platform_tok
+
+    return {
+        "authorized_owner": db_prov,
+        "claimed_by_other": False,
+        "provisioned": db_prov,
+        "has_tenant_token": False,
+        "has_platform_token": bool(platform_tok),
+        "token_available": False,
+        "binding_check_failed": False,
+        "source": "none",
+    }, None
+
+
+async def authorize_tenant_phone(m, business_id: str, phone_number_id: str | None) -> dict[str, Any]:
+    """Return non-secret tenant WhatsApp authorization evidence for readiness and UI inspection."""
+    info, _ = await _resolve_tenant_auth(m, business_id, phone_number_id)
+    return info
+
+
 async def provider_token(m, business_id: str, phone_number_id: str) -> str | None:
     """Resolve WhatsApp API token strictly scoped to business_id + phone_number_id.
 
@@ -78,23 +190,8 @@ async def provider_token(m, business_id: str, phone_number_id: str) -> str | Non
     the workspace has an explicit active administrative provisioning binding in PostgreSQL.
     Never falls back to shared WHATSAPP_ACCESS_TOKEN for unprovisioned customer numbers.
     """
-    bid = str(business_id)
-    pid = str(phone_number_id or "").strip()
-    if not pid:
-        return None
-
-    tok, claimed_by_other = tenant_map_token(bid, pid)
-    if claimed_by_other:
-        return None
-
-    binding = await m.rpc("rc7_whatsapp_check_binding", {"p_business": bid, "p_phone_number_id": pid})
-    if isinstance(binding, dict) and binding.get("claimed_by_other"):
-        return None
-    if tok:
-        return tok
-    if isinstance(binding, dict) and binding.get("provisioned") is True:
-        return os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip() or None
-    return None
+    _, tok = await _resolve_tenant_auth(m, business_id, phone_number_id)
+    return tok
 
 
 def derive_source_uuid(business_id: str, idempotency_key: str) -> str:

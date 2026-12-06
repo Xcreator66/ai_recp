@@ -189,7 +189,15 @@ async def cycle(worker_id: str | None = None, lease_seconds: int = 90) -> str:
         rules = await m.rpc("rc7_get_followup_rules", {"p_user": owner_uid, "p_business": business})
         fallback_pref = str(rules.get("calling_fallback") or "whatsapp") if isinstance(rules, dict) else "whatsapp"
         wa_st = await m.rpc("rc7_whatsapp_status", {"p_user": owner_uid, "p_business": business})
-        wa_ready = isinstance(wa_st, dict) and wa_st.get("status") == "connected"
+        wa_pid = str(wa_st.get("phone_number_id") or "") if isinstance(wa_st, dict) else ""
+        wa_rev_ok = isinstance(wa_st, dict) and wa_st.get("verified_revision") is not None and wa_st.get("verified_revision") == wa_st.get("config_revision")
+        wa_ready = (
+            isinstance(wa_st, dict)
+            and wa_st.get("status") == "connected"
+            and bool(wa_st.get("verified_waba_id"))
+            and wa_rev_ok
+            and bool(await whatsapp_service.provider_token(m, business, wa_pid))
+        )
         email_ready = automation.live_auto() and bool(lead.get("email"))
         candidates: list[str] = []
         alt = await m.rpc("rc7_resolve_contact_channel", {

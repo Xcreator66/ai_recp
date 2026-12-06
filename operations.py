@@ -100,7 +100,14 @@ def assess_scheduled(snapshot: dict[str, Any]) -> dict[str, Any]:
     active_jobs = [j for j in jobs if isinstance(j, dict) and j.get("active") is True]
     dispatcher_active = any(j.get("jobname") == "sagi_cron_dispatcher" for j in active_jobs)
 
+    last_tick_dt = _parse_iso(sched.get("last_cron_tick_at"))
     tick_age = sched.get("tick_age_seconds")
+    if type(tick_age) is not int or tick_age < 0:
+        tick_age = (
+            max(0, int((datetime.now(timezone.utc) - last_tick_dt).total_seconds()))
+            if last_tick_dt is not None
+            else None
+        )
     http_queued_age = sched.get("http_queued_age_seconds")
     completed_age = sched.get("completed_age_seconds")
     last_outcome = sched.get("last_outcome")
@@ -110,7 +117,6 @@ def assess_scheduled(snapshot: dict[str, Any]) -> dict[str, Any]:
         for k, v in workloads_raw.items()
     }
 
-    last_tick_dt = _parse_iso(sched.get("last_cron_tick_at"))
     last_queued_dt = _parse_iso(sched.get("last_http_queued_at"))
     last_invoked_dt = _parse_iso(sched.get("last_invoked_at"))
     last_completed_dt = _parse_iso(sched.get("last_completed_at"))
